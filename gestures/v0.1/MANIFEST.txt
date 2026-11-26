@@ -1,0 +1,39 @@
+=== 手势检测 Baseline v0.1 ===
+日期: 2026-12-05
+状态: 已验证可用（SDK 抓流 + MediaPipe CPU 推理 + MJPEG）
+
+架构:
+  C++ SDK 抓流端 (1280x720 MJPG, ~29.96fps)
+    -> POSIX 共享内存 /dev/shm/orbbec_frame (64B header + JPEG, 原子 seq)
+    -> Python 三线程服务 (reader / inference / render)
+    -> MJPEG HTTP 0.0.0.0:8080
+
+环境版本:
+  Python 3.12.3, mediapipe 0.10.18, protobuf 4.25.9,
+  opencv-python 4.11.0.86, numpy 1.26.4
+  相机: Orbbec Gemini 335 (SN CP0T9630015D, USB3.2)
+
+实测指标 (无手场景):
+  grab_fps 29.96 | render_fps 29.80 | infer_fps 37.2 | latency 26.8ms
+
+端点:
+  /          监控页面
+  /stream    MJPEG 流
+  /snapshot  单帧 JPEG
+  /stats     指标 JSON
+
+启动:
+  cd /root/orbbec_sdk && nohup ./tests/sdk_shm_grabber > /root/grabber.log 2>&1 &
+  nohup python3 /root/gesture_server.py > /root/gesture_server.log 2>&1 &
+
+停止:
+  pkill -f gesture_server.py; pkill -f sdk_shm_grabber
+
+回滚:
+  bash /root/gestures/v0.1/rollback.sh
+
+文件:
+  gesture_server.py          推理+渲染+HTTP 服务（三线程）
+  sdk_shm_grabber.cpp        抓流端源码（SDK -> 共享内存）
+  sdk_shm_grabber            抓流端已编译二进制
+  mjpeg_server.cpp           最早的纯监控 demo（参考用）

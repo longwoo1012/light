@@ -1,0 +1,12 @@
+# 大体积/可再生成内容，不进版本库
+wheels/
+media/
+installers/
+logs/
+__pycache__/
+legacy_pycache/
+*.pyc
+gestures/phase1/
+gestures/phase1.tar.gz
+runtime_dump/
+*.log
