@@ -12,7 +12,9 @@
   get_state()  取当前状态快照 dict
 """
 import json
+import os
 import subprocess
+import sys
 import threading
 import time
 from math import gcd
@@ -20,6 +22,12 @@ from math import gcd
 import numpy as np
 from scipy.signal import resample_poly
 
+PROJ = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(PROJ, "third_party", "shims"))
+
+# paraformer: Paraformer ONNX/CPU（方案B，默认） | hbm: 官方 asr.hbm（BPU，v0.2 行为）
+ENGINE = os.environ.get("ASR_ENGINE", "paraformer")
+PARA_DIR = os.environ.get("ASR_PARA_DIR", "/opt/models/paraformer-zh")
 MODEL = "/opt/hobot/model/s600/basic/asr.hbm"
 VOCAB = "/app/res/labels/vocab.json"
 DEVICE = "plughw:1,0"
@@ -34,6 +42,7 @@ SPECIAL = ("<pad>", "<s>", "</s>", "<unk>")
 
 _lock = threading.Lock()
 _state = {
+    "engine": ENGINE,
     "text": "", "raw": "", "ts": 0.0, "rms": 0.0, "speaking": False,
     "chunks": 0, "infer_ms": 0.0, "error": "", "ready": False,
 }
@@ -54,6 +63,31 @@ def _clean(s):
     s = s.replace("|", "")
     s = " ".join(s.split())
     return s.strip()
+
+
+class _ParaEngine:
+    """Paraformer (ONNX/CPU)，与 _Engine 同接口：transcribe(x) -> 文本。
+
+    直接吃整段 16k 单声道 float32，模型内部处理分帧与 LFR；
+    实测 RTF 约 0.03~0.05，3s 音频约 0.1~0.2s。
+    """
+
+    def __init__(self):
+        from funasr_onnx import Paraformer
+        self.m = Paraformer(PARA_DIR, batch_size=1, quantize=True)
+
+    def transcribe(self, x):
+        out = self.m(np.asarray(x, dtype=np.float32))
+        if isinstance(out, list) and out and isinstance(out[0], dict):
+            preds = out[0].get("preds")
+            if isinstance(preds, (list, tuple)):
+                return str(preds[0]).strip()
+            return str(preds or "").strip()
+        return str(out).strip()
+
+
+def _build_engine():
+    return _Engine() if ENGINE == "hbm" else _ParaEngine()
 
 
 class _Engine:
@@ -120,7 +154,8 @@ def _loop():
     while True:
         try:
             if eng is None:
-                eng = _Engine()
+                eng = _build_engine()
+                print(f"[asr] engine={ENGINE}", flush=True)
                 with _lock:
                     _state["ready"] = True
             if proc is None or proc.poll() is not None:
