@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from difflib import SequenceMatcher
 from math import gcd
 
 import numpy as np
@@ -40,10 +41,11 @@ SR = 48000
 CHANNELS = 2
 TARGET = 16000
 MAXLEN = 30000            # 模型固定输入 1.875s @16k，长音频按段推理
-CHUNK_SEC = 3             # 识别窗口长度
-HOP_SEC = 1.5             # 步进：相邻窗口重叠 CHUNK_SEC-HOP_SEC
+CHUNK_SEC = 3             # 识别窗口长度（实测 2s 上下文不足，保持 3s）
+HOP_SEC = 0.75            # 步进（P1: 1.5->0.75s，更新更跟手且不损质量）
 SILENCE_RESET_SEC = 1.2   # 连续静音时长达到此值 -> 一句结束，清空累积
 MIN_OVERLAP = 2           # 跨窗文本对齐的最小重叠字数
+MIN_ASR_SEC = 1.2         # 短窗预览：说话满此长度即先出字
 MAX_TEXT = 240            # 累积文本上限，避免字幕无限增长
 HOLD_SEC = 8.0
 SILENCE_RMS = 0.012       # 实测底噪约 0.006，语音明显高于此值
@@ -88,26 +90,35 @@ def _dedupe_tail(s):
     return s
 
 
-def _merge_text(acc, new):
-    """把新窗口结果并入累积文本：先裁重叠，再拼接。"""
+def _common_suffix(a, b):
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[-1 - i] == b[-1 - i]:
+        i += 1
+    return i
+
+
+def _merge_text(acc, new, hint=0.5):
+    """把新窗口结果并入累积文本。
+
+    相邻窗口重叠 hint 比例，因此 new 的前 hint 部分应与 acc 尾部重复。
+    按字数估算切点，再在 ±5 字内做「尾-头对齐」吸附，避免重复堆叠。
+    """
     if not new:
         return acc
     if not acc:
         return new
     if new in acc or acc.endswith(new):
         return acc
-    maxk = min(len(acc), len(new))
-    # 1) 精确：acc 的后缀 == new 的前缀
-    for k in range(maxk, MIN_OVERLAP - 1, -1):
-        if acc[-k:] == new[:k]:
-            return acc + new[k:]
-    # 2) 近似：重叠区允许 1 个字的识别差异（同一段音频、不同窗口上下文）
-    for k in range(maxk, 4, -1):
-        a, b = acc[-k:], new[:k]
-        same = sum(1 for p, q in zip(a, b) if p == q)
-        if same >= k - 1:
-            return acc + new[k - 1:]
-    return acc + new
+    est = int(round(len(new) * max(0.0, min(1.0, hint))))
+    best_k, best_s = est, -1e9
+    for k in range(max(0, est - 5), min(len(new), est + 5) + 1):
+        score = _common_suffix(acc, new[:k]) - 0.4 * abs(k - est)
+        if score > best_s:
+            best_s, best_k = score, k
+    if best_s < 0:
+        best_k = est
+    return _dedupe_tail(acc + new[best_k:])
 
 
 class _ParaEngine:
@@ -193,13 +204,17 @@ def _decode(raw):
 
 def _loop():
     hop_bytes = int(SR * HOP_SEC) * CHANNELS * 2
-    win_bytes = SR * CHUNK_SEC * CHANNELS * 2
+    win_bytes = int(SR * CHUNK_SEC) * CHANNELS * 2
+    min_bytes = int(SR * MIN_ASR_SEC) * CHANNELS * 2
     eng = None
     floor = 0.006
     proc = None
     buf = bytearray()
-    acc = ""            # 当前这一句已累积的文本
-    silent_sec = 0.0    # 连续静音时长
+    acc = ""             # 本句已合并文本（攒满一个完整窗口后才有）
+    preview = ""         # 短窗快速预览文本（会被完整窗口结果替换）
+    previewing = False
+    speech_bytes = 0
+    silent_sec = 0.0
     while True:
         try:
             if eng is None:
@@ -223,7 +238,6 @@ def _loop():
             if len(buf) > win_bytes:
                 del buf[:len(buf) - win_bytes]
 
-            # 用最新 hop 判定说话，反应更快
             hop = _decode(raw)
             rms = float(np.sqrt((hop ** 2).mean()))
             thr = max(SILENCE_RMS, floor * 2.5)
@@ -238,23 +252,47 @@ def _loop():
 
             if not speaking:
                 silent_sec += HOP_SEC
-                if acc and silent_sec >= SILENCE_RESET_SEC:
-                    # 一句结束：定格文本，清空上下文，下一句从零开始
+                speech_bytes = 0
+                if silent_sec >= SILENCE_RESET_SEC and (acc or preview):
+                    # 一句结束：定格文本（不足一个窗口时用预览结果），清空上下文
+                    final = acc or preview
                     with _lock:
-                        _state["text"] = acc
+                        _state["text"] = final
                         _state["ts"] = time.time()
                     acc = ""
+                    preview = ""
+                    previewing = False
                 continue
 
             silent_sec = 0.0
-            if len(buf) < win_bytes:
-                continue   # 预热：窗口还没攒满
+            speech_bytes = min(win_bytes, speech_bytes + len(raw))
+            avail = min(speech_bytes, win_bytes)
+            if avail < min_bytes:
+                continue
 
-            x = _decode(bytes(buf))
+            seg = _decode(bytes(buf[-avail:]))
             t1 = time.time()
-            txt = _dedupe_tail(_clean(eng.transcribe(x)))
+            txt = _dedupe_tail(_clean(eng.transcribe(seg)))
             dt = (time.time() - t1) * 1000.0
-            acc = _merge_text(acc, txt)
+
+            if avail < win_bytes:
+                # 短窗预览：先出字，等攒满完整窗口再整体替换
+                previewing = True
+                preview = txt
+                with _lock:
+                    _state["infer_ms"] = round(dt, 1)
+                    _state["raw"] = txt
+                    if txt:
+                        _state["text"] = txt
+                        _state["ts"] = time.time()
+                continue
+
+            if previewing or not acc:
+                acc = txt
+                previewing = False
+            else:
+                acc = _merge_text(acc, txt, 1.0 - HOP_SEC / CHUNK_SEC)
+            preview = acc
             if len(acc) > MAX_TEXT:
                 acc = acc[-MAX_TEXT:]
             with _lock:
@@ -274,6 +312,9 @@ def _loop():
                 pass
             proc = None
             acc = ""
+            preview = ""
+            previewing = False
+            speech_bytes = 0
             silent_sec = 0.0
             time.sleep(1.0)
 

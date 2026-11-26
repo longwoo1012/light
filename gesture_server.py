@@ -71,34 +71,73 @@ def _font(size):
     return f
 
 
+def _wrap_lines(d, text, font, width, max_lines):
+    """按字符贪心折行，超过 max_lines 返回 None。"""
+    lines, cur = [], ""
+    for ch in text:
+        if d.textlength(cur + ch, font=font) <= width:
+            cur += ch
+        else:
+            if cur:
+                lines.append(cur)
+            cur = ch
+            if len(lines) >= max_lines:
+                return None
+    if cur:
+        lines.append(cur)
+    return lines if len(lines) <= max_lines else None
+
+
+def _fit_body(d, body, font, width, max_lines):
+    """从尾部取尽可能多的文字；若被截断，首行加前省略号。"""
+    if not body:
+        return [""]
+    lines = _wrap_lines(d, body, font, width, max_lines)
+    if lines is not None:
+        return lines
+    for n in range(len(body) - 1, 0, -1):
+        lines = _wrap_lines(d, body[-n:], font, width, max_lines)
+        if lines is not None:
+            lines[0] = "…" + lines[0]
+            return lines
+    return ["…"]
+
+
 def _draw_asr(img, st):
+    """底部字幕条：保留「语音:」前缀；长句折两行，超出从前省略。"""
     h, w = img.shape[:2]
     st = st or {}
     text = st.get("text") or ""
+    prefix = "语音: "
     if text:
-        label = "语音: " + text
+        body, color = text, (130, 255, 170)
     elif st.get("speaking"):
-        label = "语音: 正在听…"
+        body, color = "正在听…", (140, 150, 165)
     else:
-        label = "语音: 等待说话…"
-    key = (label, w, h)
+        body, color = "等待说话…", (140, 150, 165)
+
+    bh = max(84, int(h * 0.15))
+    size = max(22, min(int(bh * 0.40), 40))
+    key = (prefix, body, color, w, h, size)
     if _asr_cache["key"] != key:
-        bh = max(64, int(h * 0.12))
-        size = max(26, int(bh * 0.5))
         font = _font(size)
+        line_h = size + 6
         bar = Image.new("RGB", (w, bh), (14, 16, 20))
         d = ImageDraw.Draw(bar)
-        while d.textlength(label, font=font) > w - 40 and len(label) > 6:
-            label = "…" + label[2:]
-        color = (130, 255, 170) if text else (140, 150, 165)
-        d.text((20, (bh - size) // 2 - 6), label, font=font, fill=color)
+        pw = d.textlength(prefix, font=font)
+        max_lines = 2 if bh >= 2 * line_h + 16 else 1
+        lines = _fit_body(d, body, font, w - 40 - pw, max_lines)
+        total_h = len(lines) * line_h
+        y = (bh - total_h) // 2 - 4
+        d.text((20, y), prefix, font=font, fill=(120, 200, 155))
+        for i, ln in enumerate(lines):
+            d.text((20 + pw, y + i * line_h), ln, font=font, fill=color)
         _asr_cache["bar"] = cv2.cvtColor(np.array(bar), cv2.COLOR_RGB2BGR)
         _asr_cache["y0"] = h - bh
         _asr_cache["key"] = key
     bar, y0 = _asr_cache["bar"], _asr_cache["y0"]
     roi = img[y0:h]
     cv2.addWeighted(roi, 0.25, bar, 0.75, 0, roi)
-
 
 
 def _track_gestures(lms, ema, hist, confirmed):
