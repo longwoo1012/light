@@ -10,3 +10,8 @@ gestures/phase1/
 gestures/phase1.tar.gz
 runtime_dump/
 *.log
+
+# 运行产物 / 本地备份
+*.bak.*
+*.bak
+*.log.txt
