@@ -16,6 +16,7 @@
   start()      启动后台线程（幂等）
   get_state()  取当前状态快照 dict
 """
+import collections
 import json
 import os
 import subprocess
@@ -45,10 +46,18 @@ CHUNK_SEC = 3             # 识别窗口长度（实测 2s 上下文不足，保
 HOP_SEC = 0.75            # 步进（P1: 1.5->0.75s，更新更跟手且不损质量）
 SILENCE_RESET_SEC = 1.2   # 连续静音时长达到此值 -> 一句结束，清空累积
 MIN_OVERLAP = 2           # 跨窗文本对齐的最小重叠字数
-MIN_ASR_SEC = 1.2         # 短窗预览：说话满此长度即先出字
+MIN_ASR_SEC = 0.8         # 短窗预览：说话满此长度即先出字（P0: 1.2->0.8）
 MAX_TEXT = 240            # 累积文本上限，避免字幕无限增长
 HOLD_SEC = 8.0
-SILENCE_RMS = 0.012       # 实测底噪约 0.006，语音明显高于此值
+SILENCE_RMS = 0.012       # 绝对下限（实测噪声帧 rms 峰值 0.0098，留 2dB 余量）
+VAD_RATIO = 1.6           # 自适应门限 = 底噪 x 此系数
+VAD_HYST = 0.85           # 已在发声时的回落系数（0.85：只做轻微滞回，不得低于底噪）
+SUBFRAME_SEC = 0.25       # 子帧长度：每跳切成若干子帧判断
+CONFIRM_FRAMES = 2        # 连续超阈子帧数达到此值才判为说话
+JUNK_RMS = 0.020          # 单字结果且能量低于此值 -> 判为噪声幻觉
+FLOOR_WINDOW = 60         # 底噪统计窗口（跳数，0.75s/跳 ≈ 45s）
+FLOOR_PCT = 10            # 取窗口内第 10 百分位作为底噪
+MIN_UTT_SEC = 0.30        # 句尾补识别：短于此长度的语句直接忽略
 SPECIAL = ("<pad>", "<s>", "</s>", "<unk>")
 
 _lock = threading.Lock()
@@ -66,6 +75,54 @@ def get_state():
     if st["text"] and time.time() - st["ts"] > HOLD_SEC:
         st["text"] = ""
     return st
+
+
+def _noise_floor(history, pct=FLOOR_PCT, lo=0.003):
+    """滑动窗口百分位底噪：比 EMA 更抗瞬时语音/噪声干扰。"""
+    if not history:
+        return 0.006
+    return max(lo, float(np.percentile(np.asarray(history, dtype=np.float64), pct)))
+
+
+def _frame_rms(x, n):
+    """把音频等分 n 段，返回每段 rms。"""
+    if len(x) == 0:
+        return []
+    if n <= 1 or len(x) < n:
+        return [float(np.sqrt((x ** 2).mean()))]
+    step = max(1, len(x) // n)
+    out = []
+    for i in range(0, len(x), step):
+        seg = x[i:i + step]
+        if len(seg):
+            out.append(float(np.sqrt((seg ** 2).mean())))
+    return out
+
+
+def _vad_step(hop, floor, was_speaking,
+              ratio=VAD_RATIO, hyst=VAD_HYST,
+              subframe_sec=SUBFRAME_SEC, confirm=CONFIRM_FRAMES):
+    """子帧能量 + 双帧确认 + 滞回。返回 (speaking, thr)。
+
+    滞回门限不得低于底噪（floor*1.05），否则一次尖峰触发后会被噪声永久锁死。
+    同时要求整跳能量高于底噪，单靠子帧尖峰不足以维持发声态。
+    """
+    n = max(1, int(round(len(hop) / float(TARGET * subframe_sec))))
+    sub = _frame_rms(hop, n)
+    base = max(SILENCE_RMS, floor * ratio)
+    thr = max(floor * 1.25, base * hyst) if was_speaking else base
+    hits = sum(1 for r in sub if r > thr)
+    rms = float(np.sqrt((np.asarray(hop, dtype=np.float64) ** 2).mean())) if len(hop) else 0.0
+    # 整跳能量门限绑定实际底噪：噪声水平的声音无法维持发声态
+    hold = max(SILENCE_RMS * 0.85, floor * 1.25)
+    speaking = hits >= confirm and rms > hold
+    return speaking, thr, (max(sub) if sub else 0.0), hits
+
+
+def _is_junk(txt, rms):
+    """单字结果 + 低能量 -> 噪声幻觉，丢弃。"""
+    t = (txt or "").replace(" ", "")
+    return len(t) <= 1 and rms < JUNK_RMS
 
 
 def _clean(s):
@@ -206,6 +263,7 @@ def _loop():
     hop_bytes = int(SR * HOP_SEC) * CHANNELS * 2
     win_bytes = int(SR * CHUNK_SEC) * CHANNELS * 2
     min_bytes = int(SR * MIN_ASR_SEC) * CHANNELS * 2
+    min_utt_bytes = int(SR * MIN_UTT_SEC) * CHANNELS * 2
     eng = None
     floor = 0.006
     proc = None
@@ -214,6 +272,10 @@ def _loop():
     preview = ""         # 短窗快速预览文本（会被完整窗口结果替换）
     previewing = False
     speech_bytes = 0
+    rms_hist = collections.deque(maxlen=FLOOR_WINDOW)
+    floor = 0.006
+    utt_bytes = 0        # 本句累计语音字节（静音不清零，句尾补识别用）
+    was_speaking = False
     silent_sec = 0.0
     while True:
         try:
@@ -240,12 +302,13 @@ def _loop():
 
             hop = _decode(raw)
             rms = float(np.sqrt((hop ** 2).mean()))
-            thr = max(SILENCE_RMS, floor * 2.5)
-            speaking = rms > thr
-            if not speaking:
-                floor = floor * 0.98 + rms * 0.02
+            rms_hist.append(rms)
+            floor = _noise_floor(rms_hist)
+            speaking, thr, sub_max, hits = _vad_step(hop, floor, was_speaking)
+            was_speaking = speaking
             with _lock:
                 _state["rms"] = round(rms, 4)
+                _state["dbg"] = f"thr={thr:.4f} submax={sub_max:.4f} hits={hits} floor={floor:.4f}"
                 _state["speaking"] = speaking
                 _state["chunks"] += 1
                 _state["error"] = ""
@@ -253,19 +316,26 @@ def _loop():
             if not speaking:
                 silent_sec += HOP_SEC
                 speech_bytes = 0
-                if silent_sec >= SILENCE_RESET_SEC and (acc or preview):
-                    # 一句结束：定格文本（不足一个窗口时用预览结果），清空上下文
+                if silent_sec >= SILENCE_RESET_SEC and (acc or preview or utt_bytes >= min_utt_bytes):
+                    # 一句结束：定格文本；没有任何窗口结果时，对整句补识别一次
                     final = acc or preview
+                    if not final and utt_bytes >= min_utt_bytes:
+                        seg = _decode(bytes(buf[-min(utt_bytes, win_bytes):]))
+                        final = _dedupe_tail(_clean(eng.transcribe(seg)))
+                        with _lock:
+                            _state["raw"] = final
                     with _lock:
                         _state["text"] = final
                         _state["ts"] = time.time()
                     acc = ""
                     preview = ""
                     previewing = False
+                    utt_bytes = 0
                 continue
 
             silent_sec = 0.0
             speech_bytes = min(win_bytes, speech_bytes + len(raw))
+            utt_bytes = min(win_bytes, utt_bytes + len(raw))
             avail = min(speech_bytes, win_bytes)
             if avail < min_bytes:
                 continue
@@ -274,6 +344,10 @@ def _loop():
             t1 = time.time()
             txt = _dedupe_tail(_clean(eng.transcribe(seg)))
             dt = (time.time() - t1) * 1000.0
+            if _is_junk(txt, rms):
+                with _lock:
+                    _state["infer_ms"] = round(dt, 1)
+                continue
 
             if avail < win_bytes:
                 # 短窗预览：先出字，等攒满完整窗口再整体替换
@@ -315,6 +389,8 @@ def _loop():
             preview = ""
             previewing = False
             speech_bytes = 0
+            utt_bytes = 0
+            was_speaking = False
             silent_sec = 0.0
             time.sleep(1.0)
 
