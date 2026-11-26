@@ -71,16 +71,28 @@ def _font(size):
     return f
 
 
+PAUSE_CHARS = "，。、！？；：,.!?;:"
+
+
 def _wrap_lines(d, text, font, width, max_lines):
-    """按字符贪心折行，超过 max_lines 返回 None。"""
-    lines, cur = [], ""
+    """折行：优先在标点/停顿处断开，没有标点才按字符贪心。"""
+    lines, cur, last_break = [], "", -1
     for ch in text:
         if d.textlength(cur + ch, font=font) <= width:
             cur += ch
+            if ch in PAUSE_CHARS:
+                last_break = len(cur)
         else:
-            if cur:
+            if not cur:
+                cur = ch
+                continue
+            if 0 < last_break < len(cur):
+                lines.append(cur[:last_break])
+                cur = cur[last_break:] + ch
+            else:
                 lines.append(cur)
-            cur = ch
+                cur = ch
+            last_break = len(cur) if ch in PAUSE_CHARS else -1
             if len(lines) >= max_lines:
                 return None
     if cur:
@@ -135,9 +147,18 @@ def _draw_asr(img, st):
         _asr_cache["bar"] = cv2.cvtColor(np.array(bar), cv2.COLOR_RGB2BGR)
         _asr_cache["y0"] = h - bh
         _asr_cache["key"] = key
+    # 淡出：超过 HOLD_SEC 后按 age 线性降不透明度，避免字幕突然消失
+    age = float(st.get("age") or 0.0)
+    fade = 1.0
+    if text and age > asr_worker.HOLD_SEC:
+        fade = 1.0 - (age - asr_worker.HOLD_SEC) / max(1e-3, asr_worker.FADE_SEC)
+    fade = max(0.0, min(1.0, fade))
+    if fade <= 0.02:
+        return
+    wbar = 0.75 * fade
     bar, y0 = _asr_cache["bar"], _asr_cache["y0"]
     roi = img[y0:h]
-    cv2.addWeighted(roi, 0.25, bar, 0.75, 0, roi)
+    cv2.addWeighted(roi, 1.0 - wbar, bar, wbar, 0, roi)
 
 
 def _track_gestures(lms, ema, hist, confirmed):

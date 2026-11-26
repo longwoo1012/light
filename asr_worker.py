@@ -48,7 +48,8 @@ SILENCE_RESET_SEC = 1.2   # 连续静音时长达到此值 -> 一句结束，清
 MIN_OVERLAP = 2           # 跨窗文本对齐的最小重叠字数
 MIN_ASR_SEC = 0.8         # 短窗预览：说话满此长度即先出字（P0: 1.2->0.8）
 MAX_TEXT = 240            # 累积文本上限，避免字幕无限增长
-HOLD_SEC = 8.0
+HOLD_SEC = 8.0           # 文本保留时长，之后开始淡出
+FADE_SEC = 1.5           # 淡出时长（渲染层按 age 线性降透明度）
 SILENCE_RMS = 0.012       # 绝对下限（实测噪声帧 rms 峰值 0.0098，留 2dB 余量）
 VAD_RATIO = 1.6           # 自适应门限 = 底噪 x 此系数
 VAD_HYST = 0.85           # 已在发声时的回落系数（0.85：只做轻微滞回，不得低于底噪）
@@ -72,7 +73,9 @@ _thread = None
 def get_state():
     with _lock:
         st = dict(_state)
-    if st["text"] and time.time() - st["ts"] > HOLD_SEC:
+    age = (time.time() - st["ts"]) if st["ts"] else 0.0
+    st["age"] = round(max(0.0, age), 2)
+    if st["text"] and age > HOLD_SEC + FADE_SEC:
         st["text"] = ""
     return st
 
@@ -155,11 +158,29 @@ def _common_suffix(a, b):
     return i
 
 
+def _align_split(acc, new):
+    """以 acc 尾部为锚，找出 new 中「已经说过」的部分长度。
+
+    paraformer 每窗会整句重写，不是纯追加，所以不能按字数估切点。
+    要求匹配块收尾于 acc 末尾（允许 2 字偏差），才算重叠锚点。
+    返回 (new_cut, matched_len)，无可靠锚点返回 (None, 0)。
+    """
+    tail = acc[-(len(new) + 8):]
+    best = (None, 0)
+    for m in SequenceMatcher(None, tail, new, autojunk=False).get_matching_blocks():
+        if m.size >= 3 and m.a + m.size >= len(tail) - 2 and m.size > best[1]:
+            best = (m.b + m.size, m.size)
+    return best
+
+
 def _merge_text(acc, new, hint=0.5):
     """把新窗口结果并入累积文本。
 
-    相邻窗口重叠 hint 比例，因此 new 的前 hint 部分应与 acc 尾部重复。
-    按字数估算切点，再在 ±5 字内做「尾-头对齐」吸附，避免重复堆叠。
+    相邻窗口重叠 hint 比例。三步：
+      1) 尾部锚点对齐：找 new 中已被 acc 覆盖的字符数，只追加其后内容；
+      2) 无锚点但高相似：判为「模型改写同一段」，用 new 覆盖重叠区，
+         而不是无脑追加，避免同一句堆叠多遍；
+      3) 兜底：按 hint 估算切点 + ±5 字尾头吸附。
     """
     if not new:
         return acc
@@ -167,7 +188,16 @@ def _merge_text(acc, new, hint=0.5):
         return new
     if new in acc or acc.endswith(new):
         return acc
-    est = int(round(len(new) * max(0.0, min(1.0, hint))))
+    hint = max(0.0, min(1.0, hint))
+    cut, matched = _align_split(acc, new)
+    if cut is not None and matched >= max(3, int(round(0.22 * len(new)))):
+        return _dedupe_tail(acc + new[cut:])
+
+    if SequenceMatcher(None, acc[-len(new):], new, autojunk=False).ratio() >= 0.45:
+        keep = max(0, len(acc) - int(round(len(new) * hint)))
+        return _dedupe_tail(acc[:keep] + new)
+
+    est = int(round(len(new) * hint))
     best_k, best_s = est, -1e9
     for k in range(max(0, est - 5), min(len(new), est + 5) + 1):
         score = _common_suffix(acc, new[:k]) - 0.4 * abs(k - est)
