@@ -46,7 +46,10 @@ CHUNK_SEC = 3             # 识别窗口长度（实测 2s 上下文不足，保
 HOP_SEC = 0.75            # 步进（P1: 1.5->0.75s，更新更跟手且不损质量）
 SILENCE_RESET_SEC = 1.2   # 连续静音时长达到此值 -> 一句结束，清空累积
 MIN_OVERLAP = 2           # 跨窗文本对齐的最小重叠字数
-MIN_ASR_SEC = 0.8         # 短窗预览：说话满此长度即先出字（P0: 1.2->0.8）
+MIN_ASR_SEC = 0.40        # 首次推理所需最短语音（0.8->0.4，配合细步进压首字延迟）
+PREVIEW_HOP_SEC = 0.25    # 采集/判停步进（0.75->0.25，首字更快出）
+VAD_WIN_SEC = 0.75        # VAD 判定窗口：细步进下滚动复用
+INFER_MIN_INTERVAL = 0.40 # 两次推理的最小音频间隔，避免细步进把推理次数翻倍
 MAX_TEXT = 240            # 累积文本上限，避免字幕无限增长
 HOLD_SEC = 8.0           # 文本保留时长，之后开始淡出
 FADE_SEC = 1.5           # 淡出时长（渲染层按 age 线性降透明度）
@@ -66,6 +69,7 @@ _state = {
     "engine": ENGINE,
     "text": "", "raw": "", "ts": 0.0, "rms": 0.0, "speaking": False,
     "chunks": 0, "infer_ms": 0.0, "error": "", "ready": False,
+    "final": False, "first_text_ms": 0.0,
 }
 _thread = None
 
@@ -77,6 +81,8 @@ def get_state():
     st["age"] = round(max(0.0, age), 2)
     if st["text"] and age > HOLD_SEC + FADE_SEC:
         st["text"] = ""
+    if st["text"]:
+        st["text"] = _add_punct(st["text"], final=bool(st.get("final")))
     return st
 
 
@@ -148,6 +154,47 @@ def _dedupe_tail(s):
                 changed = True
                 break
     return s
+
+
+PUNC_CHARS = "，。！？、；：,.!?;:"
+try:                       # 分词用于标点断句；缺失时退化为字符切分
+    import jieba as _jieba
+    _jieba.setLogLevel(60)
+    jieba = _jieba
+    _JIEBA_OK = True
+except Exception:          # pragma: no cover
+    jieba = None
+    _JIEBA_OK = False
+PUNC_PAUSE_WORDS = "了的地得吗呢吧啊呀哦嘛"
+PUNC_MIN_SEG = 7          # 少于 7 字不插停顿
+PUNC_MAX_SEG = 16         # 超过 16 字必须找切点
+
+
+def _add_punct(text, final=False):
+    """规则标点：按词边界切句加「，」，句末收「。」。
+
+    优先用 jieba 分词，词尾是停顿字且已攒够最短句长就断句；
+    无 jieba 时退化为按字符切。只做显示层加工，不改合并原文；已有标点原样返回。
+    """
+    text = (text or "").strip()
+    if not text or any(ch in PUNC_CHARS for ch in text):
+        return text
+    if _JIEBA_OK:
+        units = [w for w in jieba.cut(text) if w]
+    else:
+        units = list(text)
+    parts, seg = [], ""
+    for w in units:
+        seg += w
+        if len(seg) >= PUNC_MAX_SEG or (len(seg) >= PUNC_MIN_SEG and w[-1] in PUNC_PAUSE_WORDS):
+            parts.append(seg)
+            seg = ""
+    if seg:
+        parts.append(seg)
+    out = "，".join(p for p in parts if p)
+    if final:
+        out = out.rstrip("，") + "。"
+    return out
 
 
 def _common_suffix(a, b):
@@ -290,7 +337,8 @@ def _decode(raw):
 
 
 def _loop():
-    hop_bytes = int(SR * HOP_SEC) * CHANNELS * 2
+    hop_bytes = int(SR * PREVIEW_HOP_SEC) * CHANNELS * 2
+    vad_bytes = int(SR * VAD_WIN_SEC) * CHANNELS * 2
     win_bytes = int(SR * CHUNK_SEC) * CHANNELS * 2
     min_bytes = int(SR * MIN_ASR_SEC) * CHANNELS * 2
     min_utt_bytes = int(SR * MIN_UTT_SEC) * CHANNELS * 2
@@ -298,6 +346,10 @@ def _loop():
     floor = 0.006
     proc = None
     buf = bytearray()
+    vad_buf = bytearray()   # VAD 滚动窗口（VAD_WIN_SEC）
+    since_infer = 0.0       # 距上次推理累计的音频时长
+    utt_start = 0.0         # 本句起点（墙钟），用于统计首字延迟
+    sent_text = False       # 本句是否已出过文本
     acc = ""             # 本句已合并文本（攒满一个完整窗口后才有）
     preview = ""         # 短窗快速预览文本（会被完整窗口结果替换）
     previewing = False
@@ -330,12 +382,23 @@ def _loop():
             if len(buf) > win_bytes:
                 del buf[:len(buf) - win_bytes]
 
-            hop = _decode(raw)
-            rms = float(np.sqrt((hop ** 2).mean()))
+            chunk = _decode(raw)
+            rms = float(np.sqrt((chunk ** 2).mean()))
             rms_hist.append(rms)
             floor = _noise_floor(rms_hist)
-            speaking, thr, sub_max, hits = _vad_step(hop, floor, was_speaking)
+            vad_buf += raw
+            if len(vad_buf) > vad_bytes:
+                del vad_buf[:len(vad_buf) - vad_bytes]
+            prev_speaking = was_speaking
+            if len(vad_buf) >= vad_bytes:
+                speaking, thr, sub_max, hits = _vad_step(
+                    _decode(bytes(vad_buf)), floor, was_speaking)
+            else:
+                speaking, thr, sub_max, hits = was_speaking, floor * VAD_RATIO, rms, 0
             was_speaking = speaking
+            if speaking and not prev_speaking:
+                utt_start = time.time()
+                sent_text = False
             with _lock:
                 _state["rms"] = round(rms, 4)
                 _state["dbg"] = f"thr={thr:.4f} submax={sub_max:.4f} hits={hits} floor={floor:.4f}"
@@ -344,8 +407,9 @@ def _loop():
                 _state["error"] = ""
 
             if not speaking:
-                silent_sec += HOP_SEC
+                silent_sec += PREVIEW_HOP_SEC
                 speech_bytes = 0
+                since_infer = 0.0
                 if silent_sec >= SILENCE_RESET_SEC and (acc or preview or utt_bytes >= min_utt_bytes):
                     # 一句结束：定格文本；没有任何窗口结果时，对整句补识别一次
                     final = acc or preview
@@ -357,6 +421,8 @@ def _loop():
                     with _lock:
                         _state["text"] = final
                         _state["ts"] = time.time()
+                        _state["final"] = True
+                    sent_text = False
                     acc = ""
                     preview = ""
                     previewing = False
@@ -367,8 +433,10 @@ def _loop():
             speech_bytes = min(win_bytes, speech_bytes + len(raw))
             utt_bytes = min(win_bytes, utt_bytes + len(raw))
             avail = min(speech_bytes, win_bytes)
-            if avail < min_bytes:
+            since_infer += PREVIEW_HOP_SEC
+            if avail < min_bytes or since_infer < INFER_MIN_INTERVAL:
                 continue
+            since_infer = 0.0
 
             seg = _decode(bytes(buf[-avail:]))
             t1 = time.time()
@@ -387,8 +455,12 @@ def _loop():
                     _state["infer_ms"] = round(dt, 1)
                     _state["raw"] = txt
                     if txt:
+                        if not sent_text:
+                            _state["first_text_ms"] = round((time.time() - utt_start) * 1000.0)
+                            sent_text = True
                         _state["text"] = txt
                         _state["ts"] = time.time()
+                        _state["final"] = False
                 continue
 
             if previewing or not acc:
@@ -403,8 +475,12 @@ def _loop():
                 _state["infer_ms"] = round(dt, 1)
                 _state["raw"] = txt
                 if acc:
+                    if not sent_text:
+                        _state["first_text_ms"] = round((time.time() - utt_start) * 1000.0)
+                        sent_text = True
                     _state["text"] = acc
                     _state["ts"] = time.time()
+                    _state["final"] = False
         except Exception as e:
             with _lock:
                 _state["error"] = f"{type(e).__name__}: {e}"
