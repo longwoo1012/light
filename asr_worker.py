@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""ASR 常驻工作线程：DJI Mic -> 16k 单声道 -> asr.hbm -> 中文文本
+"""ASR 常驻工作线程：DJI Mic -> 16k 单声道 -> asr.hbm / Paraformer -> 中文文本
 
 设计要点：
   - 模型只加载一次，常驻复用（BPU core 0），避免每段重复初始化 345MB 模型
-  - arecord 常驻流式采集，按 CHUNK_SEC 切段，段间无进程启停空隙
+  - arecord 常驻流式采集，按 HOP_SEC 步进读流
+  - 方案A（拼接层修复，2026-11-26）：
+      * 3s 窗口 / 1.5s 步进：相邻窗口重叠 1.5s，句子跨窗不再被硬切成两半
+      * 文本对齐裁剪：新窗口结果与已累积文本做「最长后缀-前缀」匹配，裁掉重叠区
+      * 尾部重复折叠：模型自重复（如「延迟有多少延迟有多少」）压成一次
+      * 静音回合重置：连续静音 >= SILENCE_RESET_SEC 视为一句说完，清空上下文
   - 能量门限（自适应底噪）过滤静音，避免模型在静音/噪声上输出幻觉文本
   - 识别结果保留 HOLD_SEC 秒后自动清空，供渲染线程读取
 
@@ -35,7 +40,11 @@ SR = 48000
 CHANNELS = 2
 TARGET = 16000
 MAXLEN = 30000            # 模型固定输入 1.875s @16k，长音频按段推理
-CHUNK_SEC = 3
+CHUNK_SEC = 3             # 识别窗口长度
+HOP_SEC = 1.5             # 步进：相邻窗口重叠 CHUNK_SEC-HOP_SEC
+SILENCE_RESET_SEC = 1.2   # 连续静音时长达到此值 -> 一句结束，清空累积
+MIN_OVERLAP = 2           # 跨窗文本对齐的最小重叠字数
+MAX_TEXT = 240            # 累积文本上限，避免字幕无限增长
 HOLD_SEC = 8.0
 SILENCE_RMS = 0.012       # 实测底噪约 0.006，语音明显高于此值
 SPECIAL = ("<pad>", "<s>", "</s>", "<unk>")
@@ -63,6 +72,42 @@ def _clean(s):
     s = s.replace("|", "")
     s = " ".join(s.split())
     return s.strip()
+
+
+def _dedupe_tail(s):
+    """折叠紧邻重复的尾段：'延迟有多少延迟有多少' -> '延迟有多少'。"""
+    changed = True
+    while changed:
+        changed = False
+        n = len(s)
+        for k in range(n // 2, MIN_OVERLAP, -1):
+            if s[-k:] == s[-2 * k:-k]:
+                s = s[:-k]
+                changed = True
+                break
+    return s
+
+
+def _merge_text(acc, new):
+    """把新窗口结果并入累积文本：先裁重叠，再拼接。"""
+    if not new:
+        return acc
+    if not acc:
+        return new
+    if new in acc or acc.endswith(new):
+        return acc
+    maxk = min(len(acc), len(new))
+    # 1) 精确：acc 的后缀 == new 的前缀
+    for k in range(maxk, MIN_OVERLAP - 1, -1):
+        if acc[-k:] == new[:k]:
+            return acc + new[k:]
+    # 2) 近似：重叠区允许 1 个字的识别差异（同一段音频、不同窗口上下文）
+    for k in range(maxk, 4, -1):
+        a, b = acc[-k:], new[:k]
+        same = sum(1 for p, q in zip(a, b) if p == q)
+        if same >= k - 1:
+            return acc + new[k - 1:]
+    return acc + new
 
 
 class _ParaEngine:
@@ -147,10 +192,14 @@ def _decode(raw):
 
 
 def _loop():
-    frame_bytes = SR * CHUNK_SEC * CHANNELS * 2
+    hop_bytes = int(SR * HOP_SEC) * CHANNELS * 2
+    win_bytes = SR * CHUNK_SEC * CHANNELS * 2
     eng = None
     floor = 0.006
     proc = None
+    buf = bytearray()
+    acc = ""            # 当前这一句已累积的文本
+    silent_sec = 0.0    # 连续静音时长
     while True:
         try:
             if eng is None:
@@ -160,15 +209,23 @@ def _loop():
                     _state["ready"] = True
             if proc is None or proc.poll() is not None:
                 proc = _open_stream()
+                buf = bytearray()
                 print("[asr] arecord stream opened", flush=True)
-            raw = _read_exact(proc.stdout, frame_bytes)
-            if len(raw) < frame_bytes:
+            raw = _read_exact(proc.stdout, hop_bytes)
+            if len(raw) < hop_bytes:
                 proc.kill()
                 proc = None
                 time.sleep(0.3)
                 continue
-            x = _decode(raw)
-            rms = float(np.sqrt((x ** 2).mean()))
+
+            # 滑动窗口：新数据追加，保留最近 CHUNK_SEC
+            buf += raw
+            if len(buf) > win_bytes:
+                del buf[:len(buf) - win_bytes]
+
+            # 用最新 hop 判定说话，反应更快
+            hop = _decode(raw)
+            rms = float(np.sqrt((hop ** 2).mean()))
             thr = max(SILENCE_RMS, floor * 2.5)
             speaking = rms > thr
             if not speaking:
@@ -178,16 +235,33 @@ def _loop():
                 _state["speaking"] = speaking
                 _state["chunks"] += 1
                 _state["error"] = ""
+
             if not speaking:
+                silent_sec += HOP_SEC
+                if acc and silent_sec >= SILENCE_RESET_SEC:
+                    # 一句结束：定格文本，清空上下文，下一句从零开始
+                    with _lock:
+                        _state["text"] = acc
+                        _state["ts"] = time.time()
+                    acc = ""
                 continue
+
+            silent_sec = 0.0
+            if len(buf) < win_bytes:
+                continue   # 预热：窗口还没攒满
+
+            x = _decode(bytes(buf))
             t1 = time.time()
-            txt = eng.transcribe(x)
+            txt = _dedupe_tail(_clean(eng.transcribe(x)))
             dt = (time.time() - t1) * 1000.0
+            acc = _merge_text(acc, txt)
+            if len(acc) > MAX_TEXT:
+                acc = acc[-MAX_TEXT:]
             with _lock:
                 _state["infer_ms"] = round(dt, 1)
                 _state["raw"] = txt
-                if txt:
-                    _state["text"] = txt
+                if acc:
+                    _state["text"] = acc
                     _state["ts"] = time.time()
         except Exception as e:
             with _lock:
@@ -199,6 +273,8 @@ def _loop():
             except Exception:
                 pass
             proc = None
+            acc = ""
+            silent_sec = 0.0
             time.sleep(1.0)
 
 
