@@ -44,7 +44,7 @@ done
 
 # 只匹配「python 解释器 + 脚本绝对路径」的进程，避免误杀 grep/vim/其他同名脚本
 find_server_pids() {
-  local d pid cmd first second base
+  local d pid cmd first second base resolved
   for d in /proc/[0-9]*; do
     pid=${d#/proc/}
     [ "$pid" = "$$" ] && continue
@@ -56,7 +56,14 @@ find_server_pids() {
     base=$(basename -- "$first")
     case "$base" in
       python|python3|python3.*|python.*)
-        [ "$second" = "$SERVER_SCRIPT" ] && printf '%s\n' "$pid"
+        [ -n "$second" ] || continue
+        case "$second" in -*) continue ;; esac
+        # 绝对路径直接比；相对路径按进程 cwd 解析（兼容 python3 gesture_server.py 启动）
+        case "$second" in
+          /*) resolved="$second" ;;
+          *)  resolved=$(readlink -f "/proc/$pid/cwd/$second" 2>/dev/null) ;;
+        esac
+        [ "$resolved" = "$SERVER_SCRIPT" ] && printf '%s\n' "$pid"
         ;;
     esac
   done

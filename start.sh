@@ -57,16 +57,41 @@ echo "  ok"
 
 echo "[2] 启动 gesture_server"
 cd "$PROJ" || exit 1
+SERVER_PIDS_BEFORE=$(pgrep -f "python3 $SERVER" 2>/dev/null | tr '\n' ' ')
 setsid python3 "$SERVER" > "$LOGDIR/gesture_server.log" 2>&1 < /dev/null &
-sleep 3
 
-if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
-  IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-  echo "  ok -> http://${IP:-<board-ip>}:$PORT/"
-  echo "== 启动完成 =="
-  exit 0
-else
-  echo "  端口 $PORT 未监听，看日志: $LOGDIR/gesture_server.log" >&2
-  tail -5 "$LOGDIR/gesture_server.log" >&2
+# 只认「启动后新出现且仍存活」的进程，避免旧实例占着端口造成假启动
+SRV_PID=""
+for _ in $(seq 1 24); do
+  sleep 0.25
+  for cand in $(pgrep -f "python3 $SERVER" 2>/dev/null); do
+    case " $SERVER_PIDS_BEFORE " in *" $cand "*) continue ;; esac
+    kill -0 "$cand" 2>/dev/null || continue
+    SRV_PID=$cand
+    break
+  done
+  [ -n "$SRV_PID" ] && break
+done
+
+if [ -z "$SRV_PID" ]; then
+  echo "  启动失败：没有新的 gesture_server 进程存活" >&2
+  tail -8 "$LOGDIR/gesture_server.log" >&2
   exit 1
 fi
+
+OWNER=$(ss -ltnp 2>/dev/null | grep ":$PORT " | grep -o "pid=[0-9]*" | head -1 | cut -d= -f2)
+if [ -n "$OWNER" ] && [ "$OWNER" != "$SRV_PID" ]; then
+  echo "  启动失败：端口 $PORT 被其它进程 pid=$OWNER 占用，新实例 pid=$SRV_PID 未接管" >&2
+  tail -8 "$LOGDIR/gesture_server.log" >&2
+  exit 1
+fi
+if ! kill -0 "$SRV_PID" 2>/dev/null; then
+  echo "  启动失败：gesture_server pid=$SRV_PID 已退出" >&2
+  tail -8 "$LOGDIR/gesture_server.log" >&2
+  exit 1
+fi
+
+IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+echo "  ok -> http://${IP:-<board-ip>}:$PORT/ (pid=$SRV_PID)"
+echo "== 启动完成 =="
+exit 0

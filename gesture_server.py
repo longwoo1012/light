@@ -417,13 +417,27 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def main():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    # 先占端口：失败就立刻退出，不启动 asr/相机线程，避免孤儿 arecord 与假启动
+    try:
+        srv = Server(("0.0.0.0", PORT), Handler)
+    except OSError as e:
+        print(f"[main] 端口 {PORT} 绑定失败，未启动任何工作线程: {e}", flush=True)
+        sys.exit(3)
+    print(f"HTTP server listening on 0.0.0.0:{PORT}", flush=True)
     asr_worker.start()
     print("[main] asr worker started", flush=True)
     for fn in (reader_loop, inference_loop, render_loop):
         threading.Thread(target=fn, daemon=True).start()
-    srv = Server(("0.0.0.0", PORT), Handler)
-    print(f"HTTP server listening on 0.0.0.0:{PORT}", flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        print("[main] 关闭中", flush=True)
+        try:
+            srv.server_close()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     main()
