@@ -156,6 +156,13 @@ def _dedupe_tail(s):
     return s
 
 
+def _junction_dedupe(acc, add, maxk=6):
+    """接缝去重：acc 尾部与 add 头部重复 2..6 字时只保留一份。"""
+    for k in range(min(maxk, len(add)), 1, -1):
+        if acc.endswith(add[:k]):
+            return add[k:]
+    return add
+
 PUNC_CHARS = "，。！？、；：,.!?;:"
 try:                       # 分词用于标点断句；缺失时退化为字符切分
     import jieba as _jieba
@@ -238,11 +245,12 @@ def _merge_text(acc, new, hint=0.5):
     hint = max(0.0, min(1.0, hint))
     cut, matched = _align_split(acc, new)
     if cut is not None and matched >= max(3, int(round(0.22 * len(new)))):
-        return _dedupe_tail(acc + new[cut:])
+        return _dedupe_tail(acc + _junction_dedupe(acc, new[cut:]))
 
     if SequenceMatcher(None, acc[-len(new):], new, autojunk=False).ratio() >= 0.45:
         keep = max(0, len(acc) - int(round(len(new) * hint)))
-        return _dedupe_tail(acc[:keep] + new)
+        base = acc[:keep]
+        return _dedupe_tail(base + _junction_dedupe(base, new))
 
     est = int(round(len(new) * hint))
     best_k, best_s = est, -1e9
@@ -252,7 +260,7 @@ def _merge_text(acc, new, hint=0.5):
             best_s, best_k = score, k
     if best_s < 0:
         best_k = est
-    return _dedupe_tail(acc + new[best_k:])
+    return _dedupe_tail(acc + _junction_dedupe(acc, new[best_k:]))
 
 
 class _ParaEngine:
@@ -399,6 +407,10 @@ def _loop():
             if speaking and not prev_speaking:
                 utt_start = time.time()
                 sent_text = False
+                with _lock:                      # 开口即清掉上一句残留字幕
+                    if _state["text"]:
+                        _state["text"] = ""
+                        _state["final"] = False
             with _lock:
                 _state["rms"] = round(rms, 4)
                 _state["dbg"] = f"thr={thr:.4f} submax={sub_max:.4f} hits={hits} floor={floor:.4f}"
