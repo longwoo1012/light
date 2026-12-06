@@ -24,6 +24,7 @@ import gesture_rules
 import asr_worker
 import motor_monitor
 import gripper
+import voice_cmd
 from PIL import Image, ImageDraw, ImageFont
 
 cv2.setNumThreads(2)
@@ -216,7 +217,16 @@ def _draw_motors(img, st):
         tail = f" -> {tgt:.1f}" if isinstance(tgt, (int, float)) else ""
         inv = " INV" if g.get("invert") else ""
         err = " ERR" if g.get("error") else ""
-        cv2.putText(img, f"{name}{tail}{inv}{err}", (x0 + 10, yy),
+        vs = ""
+        try:
+            v = voice_cmd.get_state()
+            if v.get("mode") == "action":
+                vs = " | VOICE %.0fs" % float(v.get("left_sec") or 0)
+            elif v.get("hits"):
+                vs = " | VOICE idle"
+        except Exception:
+            pass
+        cv2.putText(img, f"{name}{tail}{inv}{err}{vs}", (x0 + 10, yy),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.46, col, 1, cv2.LINE_AA)
 
 
@@ -464,6 +474,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ok, cfg = gripper.flip()
             self._send(200, "application/json",
                        json.dumps({"ok": ok, "cfg": cfg}, ensure_ascii=False).encode())
+        elif path == "/voice":
+            self._send(200, "application/json",
+                       json.dumps(voice_cmd.get_state(), ensure_ascii=False).encode())
+        elif path == "/voice/say":
+            from urllib.parse import unquote
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            txt = ""
+            for kv in q.split("&"):
+                if kv.startswith("text="):
+                    txt = unquote(kv[5:])
+            fired = voice_cmd.say(txt)
+            self._send(200, "application/json",
+                       json.dumps({"fired": fired, "voice": voice_cmd.get_state(),
+                                   "gripper": gripper.get_state()},
+                                  ensure_ascii=False).encode())
         elif path == "/gripper/set":
             q = self.path.split("?", 1)[1] if "?" in self.path else ""
             alias = {"open": "open_counts", "close": "close_counts",
@@ -532,6 +557,8 @@ def main():
     print("[main] motor monitor started", flush=True)
     gripper.start()
     print("[main] gripper controller started", flush=True)
+    voice_cmd.start()
+    print("[main] voice action mode started", flush=True)
     for fn in (reader_loop, inference_loop, render_loop):
         threading.Thread(target=fn, daemon=True).start()
     try:

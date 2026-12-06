@@ -40,11 +40,12 @@ DEFAULTS = {
     "min_interval": 0.30,      # 两次指令最小间隔
 }
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _cfg = dict(DEFAULTS)
 _state = {
     "id": GRIPPER_ID, "state": "idle", "want": "idle", "want_since": 0.0,
     "target": None, "target_deg": None, "sent_ts": 0.0, "moves": 0, "error": "",
+    "source": "", "hold_torque": False,
 }
 
 
@@ -148,6 +149,50 @@ def _target_for(want, cfg):
     return max(base - travel, min(base + travel, int(t)))
 
 
+def _submit_move(kind, source, cfg):
+    target = _target_for(kind, cfg)
+    if target is None:
+        return False, f"no target for {kind}"
+    motor_monitor.submit({
+        "op": "move", "id": GRIPPER_ID, "pos": target,
+        "speed": cfg["speed"], "acc": cfg["acc"], "limit": cfg["torque_limit"],
+    })
+    with _lock:
+        _state.update({
+            "state": kind, "target": target,
+            "target_deg": round(target * 360.0 / 4096.0, 1),
+            "sent_ts": time.time(), "moves": _state["moves"] + 1,
+            "error": "", "source": source,
+            "hold_torque": (source == "voice"),
+        })
+    print(f"[gripper] {kind} <- {source}: goal {target} ({target * 360.0 / 4096.0:.1f}°)",
+          flush=True)
+    return True, ""
+
+
+def _submit_release(source):
+    motor_monitor.submit({"op": "torque", "id": GRIPPER_ID, "on": False})
+    with _lock:
+        _state.update({"state": "idle", "target": None, "target_deg": None,
+                       "sent_ts": time.time(), "error": "", "source": source,
+                       "hold_torque": False})
+    print(f"[gripper] idle <- {source}: torque off", flush=True)
+    return True, ""
+
+
+def command(kind, source="voice"):
+    """显式指令（语音/HTTP），不走手势去抖。kind: open | close | release"""
+    with _lock:
+        cfg = dict(_cfg)
+    if not cfg["enabled"]:
+        return False, "gripper disabled"
+    if kind == "release":
+        return _submit_release(source)
+    if kind not in ("open", "close"):
+        return False, f"unknown kind {kind}"
+    return _submit_move(kind, source, cfg)
+
+
 def update(gestures):
     """每个推理帧调用一次；gestures 为 gesture_server 的 gesture_state 列表。"""
     now = time.time()
@@ -165,24 +210,12 @@ def update(gestures):
             return
         if want == _state["state"]:
             return
+        if want == "idle":
+            # 语音下发的姿态由夹爪保持，不被「手势没手」放掉
+            if _state["source"] == "voice" and _state.get("hold_torque"):
+                return
+            _submit_release("gesture")
+            return
         if now - _state["sent_ts"] < cfg["min_interval"]:
             return
-
-        if want == "idle":
-            motor_monitor.submit({"op": "torque", "id": GRIPPER_ID, "on": False})
-            _state.update({"state": "idle", "target": None, "target_deg": None,
-                           "sent_ts": now, "error": ""})
-            print("[gripper] idle -> torque off", flush=True)
-            return
-
-        target = _target_for(want, cfg)
-        motor_monitor.submit({
-            "op": "move", "id": GRIPPER_ID, "pos": target,
-            "speed": cfg["speed"], "acc": cfg["acc"], "limit": cfg["torque_limit"],
-        })
-        _state.update({
-            "state": want, "target": target,
-            "target_deg": round(target * 360.0 / 4096.0, 1),
-            "sent_ts": now, "moves": _state["moves"] + 1, "error": "",
-        })
-        print(f"[gripper] {want} -> goal {target} ({target * 360.0 / 4096.0:.1f}°)", flush=True)
+        _submit_move(want, "gesture", cfg)
