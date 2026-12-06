@@ -32,6 +32,7 @@ CURRENT_LSB_MA = 6.5
 # ---- 写入通道：与采集共用同一线程与同一串口句柄，避免多线程抢总线 ----
 ADDR_MIN_ANGLE = 9
 ADDR_MAX_ANGLE = 11
+ADDR_MODE = 33           # 控制模式（1B）
 ADDR_ACC = 41
 ADDR_GOAL_POS = 42
 ADDR_SPEED = 46
@@ -96,6 +97,30 @@ def _exec_cmd(ph, pkt, cmd):
     if op == "torque":
         if not w1(ADDR_TORQUE, 1 if cmd.get("on") else 0):
             return False, "write torque failed"
+        return True, ""
+    if op == "params":
+        # 关节控制模式：先关扭矩再改模式（部分固件要求），再写 acc/speed/limit，最后按需开扭矩
+        mode = max(0, min(255, int(cmd.get("mode", 0))))
+        acc = max(0, min(255, int(cmd.get("acc", 50))))
+        speed = max(0, min(4095, int(cmd.get("speed", 50))))
+        limit = max(0, min(1000, int(cmd.get("limit", 100))))
+        seq = [(w1(ADDR_TORQUE, 0), "torque off"),
+               (w1(ADDR_MODE, mode), "mode"),
+               (w2(ADDR_ACC, acc), "acc"),
+               (w2(ADDR_SPEED, speed), "speed"),
+               (w2(ADDR_TORQUE_LIMIT, limit), "limit")]
+        if cmd.get("torque") is not None:
+            seq.append((w1(ADDR_TORQUE, 1 if cmd.get("torque") else 0), "torque"))
+        for ok, what in seq:
+            if not ok:
+                return False, f"write {what} failed"
+        return True, ""
+    if op == "goal":
+        # 只写目标位置（轨迹点由 arm_ctrl 逐个下发）
+        lo, hi = _ensure_limits(ph, pkt, sid)
+        pos = max(lo, min(hi, int(cmd["pos"])))
+        if not w2(ADDR_GOAL_POS, pos):
+            return False, "write goal failed"
         return True, ""
     if op != "move":
         return False, f"unknown op {op}"

@@ -4,6 +4,10 @@
 
 一句话：**看得见（相机 + 骨骼）、听得懂（麦克风 + ASR）、动得了（电机 + 夹爪）**。
 
+![Light Arm Studio 三维机械臂页面](docs/images/lightarmstudio.png)
+
+*Light Arm Studio：三维模型 + 实时关节角回显 + 滑块控制（`http://<板卡IP>:8080/arm/`）*
+
 ---
 
 ## 硬件构成
@@ -119,6 +123,26 @@
 | `/gripper/set?open=2021&close=1593&enabled=1&speed=300&limit=500` | 运行期改夹爪参数 |
 | `/voice` | 语音动作模式状态 |
 | `/voice/say?text=老灯老灯` | 注入文本走一遍匹配链路（调试用，会真实驱动电机） |
+| `/joints` | 关节角度 + 六路电机实时值（J1–J5、J6/J7 夹爪） |
+| `/arm/` | Light Arm Studio 三维网页（`light_urdf/web/`） |
+| `/arm_ctrl/state` | 关节控制状态：使能位、运动中关节、目标角、下发点数 |
+| `/arm_ctrl/enable` | POST `{"ids":[1,2,3,4,5],"on":true}` 使能/去使能 |
+| `/arm_ctrl/move` | POST `{"joint":"Joint_1","deg":30}` 七段插值运动到目标角 |
+| `/arm_ctrl/stop` | POST，停止当前运动 |
+
+---
+
+## 七、Light Arm Studio（三维可视化 + 关节控制）
+
+- **入口**：`http://<板卡IP>:8080/arm/`，three.js 在本地渲染 `light_urdf/robot.urdf`（8 个 STL、228k 三角面），不依赖外网
+- **实时关节回显**：页面轮询 `/api/joints`（≈1.3 Hz），J1–J5 与夹爪 J6/J7 跟随真机角度，右侧同步显示 M1–M6 的角度 / 电流 / 温度
+- **关节映射**：`joint_map.json` 定义 URDF 关节 ↔ 电机寄存器，`joint_deg = (pos_raw - offset) * scale * sign`，夹爪按实测行程（闭合 1593 / 张开 2021）单独标定
+- **关节控制模式**（面板上的「开启」）：
+  - 拖动 J1–J5 滑块只改预览，**松开滑块**才下发目标角，避免拖动过程狂刷串口
+  - 服务端 `arm_ctrl.py` 用**七段插值**（加加速度受限）规划轨迹，每约 10 ms 下发一个中间点；实测 3° 行程约 56 个点、0.55 s
+  - 固定参数：`mode 0`（位置伺服）、`acc 50`（≈440°/s²）、`speed 50`（≈4.4°/s）、`torque_limit 100`（≈10% 额定力矩）
+  - 「全部使能 / 全部去使能 / 停止」按钮；控制模式开启时，即使实时连接保持，滑块也不会被锁定
+  - 未使能时下发运动指令会自动先给该关节写参数并开扭矩
 
 ---
 
@@ -134,6 +158,9 @@ gemini335-gesture/
 ├── gripper.py              手势/语音 → 夹爪（含扭矩保持与空闲释放）
 ├── voice_cmd.py            语音动作模式：唤醒词、指令匹配、拼音容错
 ├── gripper_config.json     夹爪角度/速度/扭矩配置
+├── arm_ctrl.py             关节运动：七段插值规划 + 使能/去使能 + HTTP 控制
+├── joint_map.json          URDF 关节 ↔ 电机寄存器映射（sign / offset / clamp）
+├── light_urdf/             URDF 模型与 Light Arm Studio 网页（web/）
 ├── orbbec_sdk/             Orbbec SDK（lib/ 与 tests/，RUNPATH 已指向本项目 lib）
 ├── gestures/
 │   ├── stop.sh             安全关闭手势栈
@@ -194,7 +221,7 @@ bash gestures/v0.1/rollback.sh
 | v0.2 | 加入语音识别字幕（BPU `asr.hbm`） |
 | v0.3 | 换 paraformer + P0/P1/P2 优化（拼接对齐、字幕淡出、抗噪） |
 | v0.4 | 电机遥测面板 + 手势驱动夹爪（张开手掌 / 握拳） |
-| 当前 main | 语音动作模式：唤醒词「老灯老灯」+ 指令控夹爪 + 拼音级容错 |
+| v0.5 | 语音动作模式 + Light Arm Studio 三维可视化 + 实时关节回显 + 关节控制模式（七段插值，mode 0） |
 
 ---
 
@@ -206,3 +233,4 @@ bash gestures/v0.1/rollback.sh
 - 板端无默认路由时外网不通；pip 依赖走 `wheels/` 离线安装，GitHub 推送需经本机中转
 - `sdk_shm_grabber` 的 RUNPATH 由 patchelf 指向 `orbbec_sdk/lib`；重新编译或用 rollback 覆盖二进制后需重新设置
 - 所有脚本按自身位置推导路径，整个目录搬走无需改脚本
+- 关节控制力矩上限只有 10%（`torque_limit 100`）：mode 0 下 1 号关节实测回位停偏约 0.7°，疑似力矩不足或机械间隙，尚未定论

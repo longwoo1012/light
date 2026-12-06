@@ -7,6 +7,7 @@
 import collections
 import http.server
 import json
+import mimetypes
 import mmap
 import os
 import signal
@@ -15,6 +16,7 @@ import struct
 import sys
 import threading
 import time
+from urllib.parse import unquote
 
 import cv2
 import numpy as np
@@ -24,6 +26,7 @@ import gesture_rules
 import asr_worker
 import motor_monitor
 import gripper
+import arm_ctrl
 import voice_cmd
 from PIL import Image, ImageDraw, ImageFont
 
@@ -36,6 +39,79 @@ MAGIC    = 0x4643424F
 PORT     = 8080
 INFER_W, INFER_H = 640, 360
 RENDER_FPS = 30
+
+# ---- URDF 关节 <- 飞特电机映射 ----
+# 每个条目: joint=URDF 关节名, motor=电机 ID, offset=零位对应的 pos_raw(0..4095),
+#           sign=方向(+1/-1), clamp=[下限, 上限]（度）
+# offset 取当前静止姿态的 pos_raw，因此上电静止时模型即 URDF 零位；标定只需改这个文件。
+# 飞特 HD1910M: 4096 计数 / 360°，即 1 计数 ≈ 0.0879°。
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "light_urdf", "web")
+JOINT_MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "joint_map.json")
+
+DEFAULT_JOINT_MAP = [
+    {"joint": "Joint_1", "motor": 1, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_2", "motor": 2, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_3", "motor": 3, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_4", "motor": 4, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_5", "motor": 5, "sign": 1,  "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_6", "motor": 6, "sign": -1, "offset": 1593, "scale": 0.128505, "clamp": [-55, 0]},
+    {"joint": "Joint_7", "motor": 6, "sign": 1,  "offset": 1593, "scale": 0.128505, "clamp": [0, 55]},
+]
+
+
+def _load_joint_map():
+    try:
+        with open(JOINT_MAP_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data = data.get("joints") or []
+        if isinstance(data, list) and data:
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[joints] joint_map.json 读取失败，使用默认映射: {e}", flush=True)
+    return DEFAULT_JOINT_MAP
+
+
+JOINT_MAP = _load_joint_map()
+
+
+def joint_state():
+    st = motor_monitor.get_state()
+    motors = st.get("motors", [])
+    by_id = {m.get("id"): m for m in motors}
+    joints = {}
+    for item in JOINT_MAP:
+        m = by_id.get(item.get("motor"))
+        if not m or not m.get("online") or m.get("pos_raw") is None:
+            continue
+        # 默认 4096 计数 / 360°；夹爪等需要按实测行程缩放时在 joint_map.json 里给 scale
+        scale = float(item.get("scale") or (360.0 / 4096.0))
+        deg = (float(m["pos_raw"]) - float(item.get("offset", 0))) * scale
+        deg *= float(item.get("sign", 1))
+        lo, hi = item.get("clamp") or [-180, 180]
+        joints[item["joint"]] = round(max(lo, min(hi, deg)), 2)
+    return {
+        "ok": bool(joints),
+        "units": "deg",
+        "source": "fute-hd1910m",
+        "timestamp": time.time(),
+        "joints": joints,
+        "motors": [
+            {
+                "id": m.get("id"),
+                "deg": round(float(m["pos"]), 1) if m.get("pos") is not None else None,
+                "raw": m.get("pos_raw"),
+                "current_ma": m.get("current_ma"),
+                "temp": m.get("temp"),
+                "online": m.get("online"),
+            }
+            for m in motors
+        ],
+        "motors_online": sum(1 for m in motors if m.get("online")),
+        "motors_total": len(motors),
+    }
 
 HIST_LEN      = 7   # 时间滤波窗口（帧）
 CONFIRM_VOTES = 4   # 窗口内达到该票数才确认手势
@@ -417,10 +493,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
         except Exception:
             pass
+
+    def _serve_static(self, rel):
+        rel = unquote(rel)
+        root = os.path.normpath(WEB_DIR)
+        full = os.path.normpath(os.path.join(root, rel))
+        if full != root and not full.startswith(root + os.sep):
+            self._send(404, "text/plain", b"404")
+            return
+        if os.path.isdir(full):
+            full = os.path.join(full, "viewer.html")
+        try:
+            with open(full, "rb") as f:
+                body = f.read()
+        except OSError:
+            self._send(404, "text/plain", b"not found")
+            return
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith("javascript"):
+            ctype += "; charset=utf-8"
+        self._send(200, ctype, body)
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -467,9 +564,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/motors":
             self._send(200, "application/json",
                        json.dumps(motor_monitor.get_state(), ensure_ascii=False).encode())
+        elif path in ("/joints", "/api/joints"):
+            self._send(200, "application/json",
+                       json.dumps(joint_state(), ensure_ascii=False).encode())
+        elif path == "/arm" or path.startswith("/arm/"):
+            rel = path[len("/arm"):].lstrip("/") or "viewer.html"
+            self._serve_static(rel)
         elif path == "/gripper":
             self._send(200, "application/json",
                        json.dumps(gripper.get_state(), ensure_ascii=False).encode())
+        elif path == "/arm_ctrl/state":
+            self._send(200, "application/json",
+                       json.dumps(arm_ctrl.get_state(), ensure_ascii=False).encode())
         elif path == "/gripper/flip":
             ok, cfg = gripper.flip()
             self._send(200, "application/json",
@@ -512,6 +618,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", PAGE.encode())
         else:
             self._send(404, "text/plain", b"404")
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b""
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        try:
+            if path == "/arm_ctrl/enable":
+                ids = data.get("ids") or [1, 2, 3, 4, 5]
+                if isinstance(ids, (int, float)):
+                    ids = [ids]
+                res = arm_ctrl.enable(ids, bool(data.get("on", True)))
+            elif path == "/arm_ctrl/move":
+                res = arm_ctrl.move(data.get("joint"), data.get("deg"))
+            elif path == "/arm_ctrl/stop":
+                res = arm_ctrl.stop()
+            elif path == "/arm_ctrl/state":
+                res = arm_ctrl.get_state()
+            else:
+                self._send(404, "text/plain", b"404")
+                return
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        self._send(200, "application/json", json.dumps(res, ensure_ascii=False).encode())
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

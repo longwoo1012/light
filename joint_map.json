@@ -1,0 +1,12 @@
+{
+  "_comment": "URDF 关节 <- 飞特电机映射。joint_deg = (pos_raw - offset) * scale * sign，再按 clamp 截断。offset=2048 取 4096 计数中位作机械零位；夹爪按实测行程(闭合1593 / 张开2021 -> J6 0..55°)标定。标定时只改 offset/sign/scale。",
+  "joints": [
+    {"joint": "Joint_1", "motor": 1, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_2", "motor": 2, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_3", "motor": 3, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_4", "motor": 4, "sign": -1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_5", "motor": 5, "sign": 1, "offset": 2048, "clamp": [-180, 180]},
+    {"joint": "Joint_6", "motor": 6, "sign": -1, "offset": 1593, "scale": 0.128505, "clamp": [-55, 0]},
+    {"joint": "Joint_7", "motor": 6, "sign": 1, "offset": 1593, "scale": 0.128505, "clamp": [0, 55]}
+  ]
+}

@@ -18,3 +18,8 @@ runtime_dump/
 
 # 夹爪运行期配置（flip/set 会写，默认值以 gripper.py DEFAULTS 为准）
 gripper_config.json
+
+# 纯本地备份
+*.bak-*
+# 单文件生成产物（由 make_artifact_page.js 生成）
+light_urdf/web/artifact_page.html
