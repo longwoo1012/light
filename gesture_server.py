@@ -22,6 +22,7 @@ import mediapipe as mp
 
 import gesture_rules
 import asr_worker
+import motor_monitor
 from PIL import Image, ImageDraw, ImageFont
 
 cv2.setNumThreads(2)
@@ -159,6 +160,46 @@ def _draw_asr(img, st):
     bar, y0 = _asr_cache["bar"], _asr_cache["y0"]
     roi = img[y0:h]
     cv2.addWeighted(roi, 1.0 - wbar, bar, wbar, 0, roi)
+
+
+# ---- 电机状态面板（右上角）：飞特 HD1910M x N，只读遥测 ----
+MOTOR_WARN_TEMP = 60.0
+MOTOR_WARN_VOLT = 4.5
+
+
+def _draw_motors(img, st):
+    """右上角面板：每个电机一行 ID / 角度 / 电压 / 温度 / 电流。"""
+    motors = (st or {}).get("motors") or []
+    if not motors:
+        return
+    h, w = img.shape[:2]
+    rows = len(motors)
+    pw, ph = 300, 46 + rows * 24 + 8
+    x0, y0 = max(0, w - pw - 12), 12
+    if y0 + ph > h:
+        return
+    roi = img[y0:y0 + ph, x0:x0 + pw]
+    cv2.addWeighted(roi, 0.35, np.full_like(roi, (14, 16, 20)), 0.65, 0, roi)
+    cv2.rectangle(img, (x0, y0), (x0 + pw, y0 + ph), (80, 84, 92), 1)
+    online = sum(1 for m in motors if m.get("online"))
+    head = f"MOTORS {online}/{rows}   pos    V   C   mA"
+    hcol = (90, 220, 120) if online == rows else ((60, 170, 255) if online else (80, 80, 220))
+    cv2.putText(img, head, (x0 + 10, y0 + 24), cv2.FONT_HERSHEY_SIMPLEX,
+                0.5, hcol, 1, cv2.LINE_AA)
+    for i, m in enumerate(motors):
+        yy = y0 + 48 + i * 24
+        if not m.get("online"):
+            cv2.putText(img, f"M{m.get('id', '?')}  offline", (x0 + 10, yy),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (110, 110, 120), 1, cv2.LINE_AA)
+            continue
+        cur = m.get("current_ma")
+        cur_s = f"{cur:5.0f}" if isinstance(cur, (int, float)) else " ----"
+        txt = f"M{m['id']} {m['pos']:6.1f} {m['volt']:4.1f} {m['temp']:2d} {cur_s}"
+        col = (205, 235, 205)
+        if m["temp"] >= MOTOR_WARN_TEMP or m["volt"] < MOTOR_WARN_VOLT:
+            col = (60, 165, 255)
+        cv2.putText(img, txt, (x0 + 10, yy), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.46, col, 1, cv2.LINE_AA)
 
 
 def _track_gestures(lms, ema, hist, confirmed):
@@ -320,6 +361,10 @@ def render_loop():
                 _draw_asr(img, asr_worker.get_state())
             except Exception as e:
                 print("[render] asr overlay err:", e, flush=True)
+            try:
+                _draw_motors(img, motor_monitor.get_state())
+            except Exception as e:
+                print("[render] motor overlay err:", e, flush=True)
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
             if ok:
                 with lock:
@@ -372,6 +417,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/stats":
             with lock:
                 st = dict(stats)
+            try:
+                ms = motor_monitor.get_state()
+                st["motors_online"] = sum(1 for m in ms["motors"] if m.get("online"))
+                st["motors_total"] = len(ms["motors"])
+            except Exception:
+                pass
             self._send(200, "application/json", json.dumps(st).encode())
         elif path == "/gestures":
             with lock:
@@ -381,6 +432,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/asr":
             self._send(200, "application/json",
                        json.dumps(asr_worker.get_state(), ensure_ascii=False).encode())
+        elif path == "/motors":
+            self._send(200, "application/json",
+                       json.dumps(motor_monitor.get_state(), ensure_ascii=False).encode())
         elif path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", PAGE.encode())
         else:
@@ -426,6 +480,8 @@ def main():
     print(f"HTTP server listening on 0.0.0.0:{PORT}", flush=True)
     asr_worker.start()
     print("[main] asr worker started", flush=True)
+    motor_monitor.start()
+    print("[main] motor monitor started", flush=True)
     for fn in (reader_loop, inference_loop, render_loop):
         threading.Thread(target=fn, daemon=True).start()
     try:
