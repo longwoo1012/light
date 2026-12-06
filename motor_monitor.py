@@ -17,6 +17,7 @@
 import os
 import threading
 import time
+import collections
 
 PORT = os.environ.get("MOTOR_PORT", "/dev/ttyACM0")
 BAUD = int(os.environ.get("MOTOR_BAUD", "1000000"))
@@ -27,6 +28,116 @@ ADDR_PRESENT_POS = 56
 BLOCK_LEN = 8          # 56..63: pos(2) speed(2) load(2) volt(1) temp(1)
 ADDR_PRESENT_CUR = 69
 CURRENT_LSB_MA = 6.5
+
+# ---- 写入通道：与采集共用同一线程与同一串口句柄，避免多线程抢总线 ----
+ADDR_MIN_ANGLE = 9
+ADDR_MAX_ANGLE = 11
+ADDR_ACC = 41
+ADDR_GOAL_POS = 42
+ADDR_SPEED = 46
+ADDR_TORQUE_LIMIT = 48
+
+SAFE_TEMP_C = 55
+SAFE_VOLT_V = 4.3
+
+_cmd_q = collections.deque()
+_cmd_lock = threading.Lock()
+_limits = {}
+_last_write = {"ts": 0.0, "ok": None, "error": "", "cmd": None, "count": 0}
+
+
+def submit(cmd):
+    """提交一条写指令（非阻塞，由采集线程在读间隙执行）。
+    {"op": "move",   "id": 6, "pos": 2021, "speed": 300, "acc": 20, "limit": 500}
+    {"op": "torque", "id": 6, "on": False}
+    """
+    with _cmd_lock:
+        if len(_cmd_q) >= 16:
+            _cmd_q.popleft()
+        _cmd_q.append(dict(cmd))
+
+
+def last_write():
+    with _cmd_lock:
+        return dict(_last_write)
+
+
+def _record(ok, error, cmd):
+    with _cmd_lock:
+        _last_write.update({"ts": time.time(), "ok": ok, "error": error,
+                            "cmd": cmd, "count": _last_write["count"] + 1})
+
+
+def _ensure_limits(ph, pkt, sid):
+    if sid in _limits:
+        return _limits[sid]
+    from scservo_sdk import COMM_SUCCESS
+    lo, r1, _ = pkt.read2ByteTxRx(ph, sid, ADDR_MIN_ANGLE)
+    hi, r2, _ = pkt.read2ByteTxRx(ph, sid, ADDR_MAX_ANGLE)
+    if r1 != COMM_SUCCESS or r2 != COMM_SUCCESS or hi <= lo:
+        lo, hi = 0, 4095
+    _limits[sid] = (int(lo), int(hi))
+    return _limits[sid]
+
+
+def _exec_cmd(ph, pkt, cmd):
+    from scservo_sdk import COMM_SUCCESS
+    sid = int(cmd["id"])
+    op = cmd.get("op")
+
+    def w1(addr, val):
+        r, _ = pkt.write1ByteTxRx(ph, sid, addr, int(val) & 0xFF)
+        return r == COMM_SUCCESS
+
+    def w2(addr, val):
+        r, _ = pkt.write2ByteTxRx(ph, sid, addr, int(val) & 0xFFFF)
+        return r == COMM_SUCCESS
+
+    if op == "torque":
+        if not w1(ADDR_TORQUE, 1 if cmd.get("on") else 0):
+            return False, "write torque failed"
+        return True, ""
+    if op != "move":
+        return False, f"unknown op {op}"
+
+    lo, hi = _ensure_limits(ph, pkt, sid)
+    pos = max(lo, min(hi, int(cmd["pos"])))
+    speed = max(0, min(4095, int(cmd.get("speed", 300))))
+    acc = max(0, min(255, int(cmd.get("acc", 20))))
+    limit = max(0, min(1000, int(cmd.get("limit", 500))))
+    # 顺序与实测 nudge 脚本一致：参数 -> 开扭矩 -> 最后写目标位置
+    for ok, what in ((w2(ADDR_ACC, acc), "acc"),
+                     (w2(ADDR_SPEED, speed), "speed"),
+                     (w2(ADDR_TORQUE_LIMIT, limit), "limit"),
+                     (w1(ADDR_TORQUE, 1), "torque"),
+                     (w2(ADDR_GOAL_POS, pos), "goal")):
+        if not ok:
+            return False, f"write {what} failed"
+    return True, ""
+
+
+def _drain_cmds(ph, pkt, out):
+    while True:
+        with _cmd_lock:
+            cmd = _cmd_q.popleft() if _cmd_q else None
+        if cmd is None:
+            return
+        sid = int(cmd.get("id", -1))
+        m = out.get(sid) or {}
+        if not m.get("online"):
+            _record(False, "motor offline", cmd)
+            continue
+        if (m.get("temp") or 0) >= SAFE_TEMP_C:
+            _record(False, f"temp {m.get('temp')}C too high", cmd)
+            continue
+        if (m.get("volt") or 9.0) < SAFE_VOLT_V:
+            _record(False, f"volt {m.get('volt')}V too low", cmd)
+            continue
+        try:
+            ok, err = _exec_cmd(ph, pkt, cmd)
+        except Exception as e:
+            ok, err = False, str(e)
+        _record(ok, err, cmd)
 
 RATE_HZ = 10.0         # 状态块刷新率
 CUR_EVERY = 5          # 电流每 5 个周期读一次（2 Hz），避免总线被读请求塞满
@@ -127,6 +238,7 @@ def _loop():
                 print(f"[motor] port opened {PORT} @ {BAUD}, ids={IDS}", flush=True)
             tick += 1
             online = _read_round(ph, pkt, gsr, tick, out)
+            _drain_cmds(ph, pkt, out)
             fails = 0 if online else fails + 1
             with _lock:
                 _state.update({

@@ -23,6 +23,7 @@ import mediapipe as mp
 import gesture_rules
 import asr_worker
 import motor_monitor
+import gripper
 from PIL import Image, ImageDraw, ImageFont
 
 cv2.setNumThreads(2)
@@ -168,13 +169,18 @@ MOTOR_WARN_VOLT = 4.5
 
 
 def _draw_motors(img, st):
-    """右上角面板：每个电机一行 ID / 角度 / 电压 / 温度 / 电流。"""
+    """右上角面板：每个电机一行 ID / 角度 / 电压 / 温度 / 电流，底部一行夹爪状态。"""
     motors = (st or {}).get("motors") or []
     if not motors:
         return
+    try:
+        g = gripper.get_state()
+    except Exception:
+        g = None
+    extra = 26 if (g and g.get("enabled")) else 0
     h, w = img.shape[:2]
     rows = len(motors)
-    pw, ph = 300, 46 + rows * 24 + 8
+    pw, ph = 300, 46 + rows * 24 + 8 + extra
     x0, y0 = max(0, w - pw - 12), 12
     if y0 + ph > h:
         return
@@ -200,6 +206,18 @@ def _draw_motors(img, st):
             col = (60, 165, 255)
         cv2.putText(img, txt, (x0 + 10, yy), cv2.FONT_HERSHEY_SIMPLEX,
                     0.46, col, 1, cv2.LINE_AA)
+    if extra:
+        yy = y0 + 48 + rows * 24 + 4
+        gs_map = {"open": ("GRIP OPEN", (90, 220, 120)),
+                  "close": ("GRIP CLOSE", (60, 170, 255)),
+                  "idle": ("GRIP IDLE", (150, 150, 160))}
+        name, col = gs_map.get(g.get("state"), ("GRIP ?", (150, 150, 160)))
+        tgt = g.get("target_deg")
+        tail = f" -> {tgt:.1f}" if isinstance(tgt, (int, float)) else ""
+        inv = " INV" if g.get("invert") else ""
+        err = " ERR" if g.get("error") else ""
+        cv2.putText(img, f"{name}{tail}{inv}{err}", (x0 + 10, yy),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, col, 1, cv2.LINE_AA)
 
 
 def _track_gestures(lms, ema, hist, confirmed):
@@ -283,6 +301,10 @@ def inference_loop():
                 for hl in res.multi_hand_landmarks:
                     lms.append([(p.x, p.y, p.z) for p in hl.landmark])
             ema, hist, confirmed, gs = _track_gestures(lms, ema, hist, confirmed)
+            try:
+                gripper.update(gs)
+            except Exception as e:
+                print("[infer] gripper err:", e, flush=True)
             inst = 1000.0 / max(dt_ms, 1e-3)
             fps  = inst * 0.15 + fps * 0.85 if n > 3 else inst
             n   += 1
@@ -435,6 +457,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/motors":
             self._send(200, "application/json",
                        json.dumps(motor_monitor.get_state(), ensure_ascii=False).encode())
+        elif path == "/gripper":
+            self._send(200, "application/json",
+                       json.dumps(gripper.get_state(), ensure_ascii=False).encode())
+        elif path == "/gripper/flip":
+            ok, cfg = gripper.flip()
+            self._send(200, "application/json",
+                       json.dumps({"ok": ok, "cfg": cfg}, ensure_ascii=False).encode())
+        elif path == "/gripper/set":
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            alias = {"open": "open_counts", "close": "close_counts",
+                     "base": "base_counts", "travel": "max_travel_counts",
+                     "speed": "speed", "acc": "acc", "limit": "torque_limit",
+                     "enabled": "enabled", "invert": "invert"}
+            kw = {}
+            try:
+                for kv in q.split("&"):
+                    if "=" not in kv:
+                        continue
+                    k, v = kv.split("=", 1)
+                    if k in alias:
+                        kw[alias[k]] = v
+                ok, cfg = gripper.set_config(**kw)
+            except Exception as e:
+                ok, cfg = False, {"error": str(e)}
+            self._send(200, "application/json",
+                       json.dumps({"ok": ok, "cfg": cfg}, ensure_ascii=False).encode())
         elif path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", PAGE.encode())
         else:
@@ -482,6 +530,8 @@ def main():
     print("[main] asr worker started", flush=True)
     motor_monitor.start()
     print("[main] motor monitor started", flush=True)
+    gripper.start()
+    print("[main] gripper controller started", flush=True)
     for fn in (reader_loop, inference_loop, render_loop):
         threading.Thread(target=fn, daemon=True).start()
     try:

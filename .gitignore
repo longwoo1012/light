@@ -15,3 +15,6 @@ runtime_dump/
 *.bak.*
 *.bak
 *.log.txt
+
+# 夹爪运行期配置（flip/set 会写，默认值以 gripper.py DEFAULTS 为准）
+gripper_config.json
