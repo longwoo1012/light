@@ -13,7 +13,8 @@ gemini335-gesture/
 ├── gestures/
 │   ├── stop.sh             安全关闭手势栈
 │   ├── v0.1/               v0.1 baseline（存档 + rollback.sh）
-│   ├── v0.2/               v0.2 baseline：v0.1 + 语音字幕（当前正式基线）
+│   ├── v0.2/               v0.2 baseline：v0.1 + 语音字幕（BPU asr.hbm）
+│   ├── v0.3/               v0.3 baseline：paraformer + P0/P1/P2（当前正式基线）
 │   └── phase1/             Phase 1 产物（tflite -> ONNX 转换 + 报告）
 ├── gemini_test/            早期取流测试脚本
 ├── media/                  录制视频与快照
@@ -31,7 +32,8 @@ stop-gesture                 # 安全关闭，释放 8080 与 /dev/shm
 stop-gesture --keep-camera   # 只关网页服务，保留相机取流
 stop-gesture --dry-run       # 只看会关闭哪些进程
 
-bash gestures/v0.2/rollback.sh   # 回滚到 v0.2（当前基线）并重启
+bash gestures/v0.3/rollback.sh   # 回滚到 v0.3（当前基线）并重启
+bash gestures/v0.2/rollback.sh   # 回滚到 v0.2 并重启
 bash gestures/v0.1/rollback.sh   # 回滚到 v0.1 并重启
 ```
 
