@@ -576,6 +576,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/arm_ctrl/state":
             self._send(200, "application/json",
                        json.dumps(arm_ctrl.get_state(), ensure_ascii=False).encode())
+        elif path == "/arm_ctrl/home":
+            self._send(200, "application/json",
+                       json.dumps(arm_ctrl.load_home(), ensure_ascii=False).encode())
         elif path == "/gripper/flip":
             ok, cfg = gripper.flip()
             self._send(200, "application/json",
@@ -594,6 +597,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json",
                        json.dumps({"fired": fired, "voice": voice_cmd.get_state(),
                                    "gripper": gripper.get_state()},
+                                  ensure_ascii=False).encode())
+        elif path == "/gripper/command":
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            kind = ""
+            for kv in q.split("&"):
+                if kv.startswith("kind="):
+                    kind = kv[5:]
+            ok, err = gripper.command(kind, source="http")
+            self._send(200, "application/json",
+                       json.dumps({"ok": ok, "err": err, "gripper": gripper.get_state()},
                                   ensure_ascii=False).encode())
         elif path == "/gripper/set":
             q = self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -640,6 +653,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 res = arm_ctrl.enable(ids, bool(data.get("on", True)))
             elif path == "/arm_ctrl/move":
                 res = arm_ctrl.move(data.get("joint"), data.get("deg"))
+            elif path == "/arm_ctrl/move_all":
+                res = arm_ctrl.move_all(data.get("targets") or [], data.get("limit"))
+            elif path == "/arm_ctrl/home":
+                act = str(data.get("action") or "record")
+                if act == "load":
+                    res = arm_ctrl.load_home(data.get("name") or "home")
+                else:
+                    res = arm_ctrl.record_home(data.get("name") or "home")
+            elif path == "/arm_ctrl/movej":
+                res = arm_ctrl.movej(data.get("targets"), data.get("limit"),
+                                     data.get("name"), bool(data.get("dry_run", False)))
+            elif path == "/arm_ctrl/probe":
+                res = arm_ctrl.probe(data.get("ids"))
+            elif path == "/arm_ctrl/trajectory":
+                res = arm_ctrl.run_trajectory(data.get("name") or "", data.get("limit"))
+            elif path == "/trajectories":
+                res = {"ok": True, "trajectories": arm_ctrl.load_trajectories()}
             elif path == "/arm_ctrl/stop":
                 res = arm_ctrl.stop()
             elif path == "/arm_ctrl/state":

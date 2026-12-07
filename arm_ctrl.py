@@ -6,7 +6,8 @@
       本模块从电机当前原始位置到目标原始位置做七段插值（jerk 限幅 S 曲线）->
       规划线程按固定节拍把中间目标位置交给 motor_monitor 的串口线程写入。
 
-固定参数（按需求）：控制模式 4（寄存器 33）、加速度 50（41）、速度 50（46）、力矩 100（48）。
+固定参数：控制模式 0（寄存器 33）、加速度 50（41）、速度 50（46）、力矩 300（48，=30%）。
+力矩 100（10%）在 5V 供电下推不动 J3/J4 这类负重关节，实测跟踪残差 12.7°，故默认提到 300。
 只允许 J1-J5；夹爪（电机 6）仍由 gesture/voice 链路控制，这里不碰。
 """
 import json
@@ -19,11 +20,13 @@ import motor_monitor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JOINT_MAP_PATH = os.path.join(HERE, "joint_map.json")
+TRAJ_PATH = os.path.join(HERE, "trajectories.json")
+HOME_PATH = os.path.join(HERE, "home.json")
 
 MODE = 0
 ACC = 50
 SPEED = 50
-TORQUE_LIMIT = 100
+TORQUE_LIMIT = 300
 
 ARM_JOINTS = ("Joint_1", "Joint_2", "Joint_3", "Joint_4", "Joint_5")
 
@@ -35,6 +38,11 @@ J_MAX = 600.0 * COUNTS_PER_DEG     # 600 deg/s^3
 SAMPLE_DT = 0.01                   # 轨迹采样步长
 TICK = 0.05                        # 下发节拍
 MAX_STEP_DEG = float(os.environ.get("ARM_CTRL_MAX_STEP_DEG", "120"))
+# 使能阶段的稳定窗口：5V 供电下 30% 力矩撑不住当前姿态，会先下垂再被拉回，
+# 所以使能力矩取 max(limit, PRIME_LIMIT_MIN)，并给足稳定时间再判定 drift。
+PRIME_LIMIT_MIN = int(os.environ.get("ARM_PRIME_LIMIT_MIN", "500"))
+PRIME_SETTLE = float(os.environ.get("ARM_PRIME_SETTLE", "1.2"))
+PRIME_DRIFT_DEG = float(os.environ.get("ARM_PRIME_DRIFT_DEG", "3.0"))
 
 _lock = threading.RLock()
 _job = None
@@ -176,7 +184,7 @@ def _worker():
             time.sleep(0.02)
             continue
         t0 = time.time()
-        n = len(job["samples"])
+        n = len(job["alpha"])
         last = -1
         while True:
             with _lock:
@@ -184,8 +192,10 @@ def _worker():
                     break
             idx = min(n - 1, int((time.time() - t0) / job["dt"]))
             if idx != last:
-                pos = job["q0"] + job["sign"] * job["samples"][idx]
-                motor_monitor.submit({"op": "goal", "id": job["sid"], "pos": int(round(pos))})
+                a = job["alpha"][idx]
+                for leg in job["legs"]:
+                    motor_monitor.submit({"op": "goal", "id": leg["sid"],
+                                          "pos": int(round(leg["q0"] + leg["delta"] * a))})
                 last = idx
                 with _lock:
                     _state["sent"] = last + 1
@@ -235,13 +245,17 @@ def move(joint, deg):
         return {"ok": False, "error": "step %.1f deg exceeds limit %.1f deg"
                 % (step_deg, MAX_STEP_DEG)}
     if not _state["enabled"].get(sid):
-        motor_monitor.submit({"op": "params", "id": sid, "mode": MODE, "acc": ACC,
-                              "speed": SPEED, "limit": TORQUE_LIMIT, "torque": True})
+        seq = motor_monitor.submit({"op": "params", "id": sid, "mode": MODE, "acc": ACC,
+                                    "speed": SPEED, "limit": TORQUE_LIMIT, "torque": True})
+        r = motor_monitor.wait_result(seq, timeout=3.0)
+        if not r["ok"]:
+            return {"ok": False, "error": "M%d enable failed: %s" % (sid, r["error"])}
         with _lock:
             _state["enabled"][sid] = True
     samples = plan7(abs(d_raw))
-    job = {"sid": sid, "joint": joint, "q0": start,
-           "sign": 1 if d_raw >= 0 else -1, "samples": samples, "dt": SAMPLE_DT}
+    span = samples[-1] or 1.0
+    job = {"legs": [{"sid": sid, "joint": joint, "q0": start, "delta": d_raw}],
+           "alpha": [s / span for s in samples], "dt": SAMPLE_DT}
     _ensure_worker()
     with _lock:
         _job = job
@@ -264,6 +278,329 @@ def stop():
         _job = None
         _state.update({"moving": False, "error": "", "last_ts": time.time()})
     return {"ok": True, "state": get_state()}
+
+
+def probe(ids=None):
+    """读回电机寄存器（只读诊断）：mode/torque/goal/speed/acc/limit/限位。"""
+    ids = [int(i) for i in (ids or [1, 2, 3, 4, 5])]
+    for sid in ids:
+        motor_monitor.wait_result(motor_monitor.submit({"op": "probe", "id": sid}), timeout=3.0)
+    probe_data = motor_monitor.get_state().get("probe", {})
+    return {"ok": True, "probe": {str(k): v for k, v in probe_data.items() if k in ids}}
+
+
+# ---------------- 命名位姿（home）与 MoveJ ----------------
+
+def snapshot_pose():
+    """读当前六轴实际角度。返回 (pose, err)；gripper 只记录，不参与五轴 MoveJ。"""
+    st = motor_monitor.get_state() or {}
+    age = st.get("age")
+    if age is not None and float(age) > 2.0:
+        return None, "motor state stale %.2fs" % float(age)
+    motors = {m.get("id"): m for m in (st.get("motors") or [])}
+    joints, raw = {}, {}
+    for joint in ARM_JOINTS:
+        item = _item_for(joint)
+        if not item:
+            return None, "no motor mapping for %s" % joint
+        sid = int(item["motor"])
+        m = motors.get(sid)
+        if not m or not m.get("online") or m.get("pos_raw") is None:
+            return None, "motor %d offline" % sid
+        raw[joint] = int(m["pos_raw"])
+        joints[joint] = round(raw_to_deg(item, raw[joint]), 2)
+    grip = None
+    gitem = _item_for("Joint_6")
+    if gitem:
+        g = motors.get(int(gitem["motor"]))
+        if g and g.get("online") and g.get("pos_raw") is not None:
+            grip = {"motor": int(gitem["motor"]), "raw": int(g["pos_raw"]),
+                    "deg": round(raw_to_deg(gitem, g["pos_raw"]), 2)}
+    return {"joints": joints, "raw": raw, "gripper": grip}, ""
+
+
+def record_home(name="home", path=None):
+    """把当前电机实际角度记录成命名位姿文件（默认 home.json）。"""
+    p = path or HOME_PATH
+    pose, err = snapshot_pose()
+    if err:
+        return {"ok": False, "error": err}
+    doc = {
+        "_comment": "命名位姿：record 时读到的六轴实际角度（度）。MoveJ 以此为 target，"
+                    "起点永远是执行时的当前实际角度；raw 为电机计数便于复核；"
+                    "gripper 仅记录，不参与五轴 MoveJ。",
+        "name": name,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "joints": pose["joints"],
+        "raw": pose["raw"],
+        "gripper": pose["gripper"],
+    }
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, p)
+    print("[arm_ctrl] record pose %s -> %s %s" % (name, p, pose["joints"]), flush=True)
+    return {"ok": True, "name": name, "path": p, "pose": doc}
+
+
+def load_home(name="home", path=None):
+    """读命名位姿文件；缺失时返回 ok=False，不抛异常。"""
+    p = path or HOME_PATH
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f) or {}
+    except FileNotFoundError:
+        return {"ok": False, "error": "位姿 %s 未记录（%s 不存在）" % (name, p)}
+    except Exception as e:
+        return {"ok": False, "error": "位姿读取失败: %s" % e}
+    if not isinstance(d, dict) or not (d.get("joints") or {}):
+        return {"ok": False, "error": "位姿文件格式不对: %s" % p}
+    d["path"] = p
+    return {"ok": True, "name": d.get("name") or name, "pose": d}
+
+
+def _preview_legs(pairs):
+    """MoveJ 只读预算：各轴当前实际位置 -> 目标位置（不下发）。"""
+    legs = []
+    for joint, deg in pairs:
+        item = _item_for(joint)
+        if not item:
+            return None, "no motor mapping for %s" % joint
+        sid = int(item["motor"])
+        m = _motor(sid)
+        if not m or not m.get("online") or m.get("pos_raw") is None:
+            return None, "motor %d offline" % sid
+        try:
+            deg = float(deg)
+        except (TypeError, ValueError):
+            return None, "bad target for %s" % joint
+        start = int(m["pos_raw"])
+        target = deg_to_raw(item, deg)
+        legs.append({"joint": joint, "sid": sid, "q0": start, "delta": target - start,
+                     "target": target, "deg": deg,
+                     "start_deg": round(raw_to_deg(item, start), 2),
+                     "target_deg": round(raw_to_deg(item, target), 2)})
+    return legs, ""
+
+
+def movej(targets=None, limit=None, name=None, dry_run=False):
+    """MoveJ：以电机当前实际角度为起点，七段插值到指定关节角。
+
+    targets: {"Joint_1": 179.2, ...} 或 [J1..J5]（度）
+    name:    直接用已记录的命名位姿（如 "home"），与 targets 二选一
+    dry_run: 只算轨迹不动作，用于执行前确认
+    """
+    if name:
+        hp = load_home(name)
+        if not hp.get("ok"):
+            return {"ok": False, "error": hp.get("error")}
+        tg = (hp.get("pose") or {}).get("joints") or {}
+        pairs = [(j, tg.get(j)) for j in ARM_JOINTS]
+    elif isinstance(targets, dict):
+        pairs = [(j, targets.get(j)) for j in ARM_JOINTS]
+    elif isinstance(targets, (list, tuple)):
+        if len(targets) < len(ARM_JOINTS):
+            return {"ok": False, "error": "need 5 target angles (J1-J5), got %d" % len(targets)}
+        pairs = list(zip(ARM_JOINTS, targets))
+    else:
+        return {"ok": False, "error": "targets must be a dict or a 5-element list"}
+    if any(v is None for _, v in pairs):
+        return {"ok": False, "error": "need target angles for J1-J5"}
+
+    legs, err = _preview_legs(pairs)
+    if err:
+        return {"ok": False, "error": err}
+    dmax = max(abs(l["delta"]) for l in legs)
+    step_deg = dmax / COUNTS_PER_DEG
+    preview = {
+        "name": name,
+        "legs": [{"joint": l["joint"], "motor": l["sid"],
+                  "start_deg": l["start_deg"], "target_deg": l["target_deg"],
+                  "delta_deg": round(l["delta"] / COUNTS_PER_DEG, 2)} for l in legs],
+        "max_step_deg": round(step_deg, 2),
+    }
+    if step_deg > MAX_STEP_DEG:
+        return {"ok": False,
+                "error": "step %.1f deg exceeds limit %.1f deg" % (step_deg, MAX_STEP_DEG),
+                "preview": preview}
+    if dry_run:
+        samples = plan7(dmax) if dmax > 0 else [0.0]
+        preview["points"] = len(samples)
+        preview["duration"] = round((len(samples) - 1) * SAMPLE_DT, 2)
+        return {"ok": True, "dry_run": True, "preview": preview}
+
+    res = move_all({l["joint"]: l["deg"] for l in legs}, limit)
+    res["mode"] = "movej"
+    if name:
+        res["name"] = name
+    res["preview"] = preview
+    return res
+
+
+def load_trajectories():
+    """读命名轨迹表；文件缺失或损坏时返回空表，不影响其它功能。"""
+    try:
+        with open(TRAJ_PATH, "r", encoding="utf-8") as f:
+            return (json.load(f) or {}).get("trajectories") or {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print("[arm_ctrl] load trajectories failed: %s" % e, flush=True)
+        return {}
+
+
+def _apply_gripper_later(kind):
+    while get_state().get("moving"):
+        time.sleep(0.1)
+    time.sleep(0.3)
+    try:
+        import gripper
+        ok, err = gripper.command(kind, source="trajectory")
+        print("[arm_ctrl] trajectory gripper %s -> ok=%s %s" % (kind, ok, err), flush=True)
+    except Exception as e:
+        print("[arm_ctrl] trajectory gripper failed: %s" % e, flush=True)
+
+
+def run_trajectory(name, limit=None):
+    """按名字执行预设轨迹：五关节同步七段插值，到位后再做夹爪动作。"""
+    trajs = load_trajectories()
+    t = trajs.get(name)
+    if not t:
+        return {"ok": False, "error": "unknown trajectory: %s" % name, "known": sorted(trajs)}
+    joints = t.get("joints") or {}
+    targets = [joints.get(j) for j in ARM_JOINTS]
+    if any(v is None for v in targets):
+        return {"ok": False, "error": "trajectory %s missing joints" % name,
+                "need": list(ARM_JOINTS)}
+    res = move_all(targets, limit)
+    res["trajectory"] = name
+    grip = t.get("gripper")
+    if res.get("ok") and grip in ("open", "close"):
+        threading.Thread(target=_apply_gripper_later, args=(grip,), daemon=True).start()
+        res["gripper"] = grip
+    return res
+
+
+def move_all(targets, limit=None):
+    """五关节同步七段插值：共用同一时间标度，路径 = 关节空间直线。
+
+    折叠起始姿态的机械余量只有零点几毫米，单关节硬拗会被互锁顶住；
+    同步插值保证轨迹始终落在仿真验证过的那条直线上。
+    limit 为力矩限幅（0-1000，100=10%），默认用模块常量。
+    """
+    global _job
+    limit = max(0, min(1000, int(TORQUE_LIMIT if limit is None else limit)))
+    if isinstance(targets, dict):
+        pairs = [(j, targets.get(j)) for j in ARM_JOINTS]
+    else:
+        pairs = list(zip(ARM_JOINTS, targets))
+    if any(v is None for _, v in pairs):
+        return {"ok": False, "error": "need target angles for J1-J5"}
+    with _lock:
+        if _job is not None:
+            return {"ok": False, "error": "busy: a move is already running"}
+
+    legs = []
+    for joint, deg in pairs:
+        item = _item_for(joint)
+        if not item:
+            return {"ok": False, "error": "no motor mapping for %s" % joint}
+        sid = int(item["motor"])
+        m = _motor(sid)
+        if not m or not m.get("online") or m.get("pos_raw") is None:
+            return {"ok": False, "error": "motor %d offline" % sid}
+        try:
+            deg = float(deg)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad target for %s" % joint}
+        start = int(m["pos_raw"])
+        target = deg_to_raw(item, deg)
+        legs.append({"sid": sid, "joint": joint, "q0": start,
+                     "delta": target - start, "target": target,
+                     "deg": round(raw_to_deg(item, target), 2)})
+
+    dmax = max(abs(l["delta"]) for l in legs)
+    if dmax / COUNTS_PER_DEG > MAX_STEP_DEG:
+        return {"ok": False, "error": "step %.1f deg exceeds limit %.1f"
+                % (dmax / COUNTS_PER_DEG, MAX_STEP_DEG)}
+
+    # 1) 使能：逐条等回执，不能把「已提交」当成「已使能」
+    prime_limit = max(limit, PRIME_LIMIT_MIN)
+    seqs = [motor_monitor.submit({"op": "params", "id": l["sid"], "mode": MODE,
+                                  "acc": ACC, "speed": SPEED,
+                                  "limit": prime_limit, "torque": True}) for l in legs]
+    for leg, s in zip(legs, seqs):
+        r = motor_monitor.wait_result(s, timeout=4.0)
+        if not r["ok"]:
+            return {"ok": False, "error": "M%d enable failed: %s" % (leg["sid"], r["error"])}
+        with _lock:
+            _state["enabled"][leg["sid"]] = True
+
+    # 2) 目标钉在当前值，再读回扭矩寄存器确认真的上了扭矩
+    for leg in legs:
+        motor_monitor.wait_result(motor_monitor.submit(
+            {"op": "goal", "id": leg["sid"], "pos": leg["q0"]}), timeout=3.0)
+    for leg in legs:
+        motor_monitor.wait_result(motor_monitor.submit(
+            {"op": "probe", "id": leg["sid"]}), timeout=3.0)
+    probe = motor_monitor.get_state().get("probe", {})
+    bad = ["M%d torque=%s" % (l["sid"], (probe.get(l["sid"]) or {}).get("torque"))
+           for l in legs if (probe.get(l["sid"]) or {}).get("torque") != 1]
+    if bad:
+        return {"ok": False, "error": "torque not on: " + ", ".join(bad), "probe": probe}
+
+    def _check_drift():
+        out = []
+        for leg in legs:
+            now = (_motor(leg["sid"]) or {}).get("pos_raw")
+            if now is None:
+                out.append("M%d offline" % leg["sid"])
+            else:
+                d = (now - leg["q0"]) / COUNTS_PER_DEG
+                if abs(d) > PRIME_DRIFT_DEG:
+                    out.append("M%d %.1f deg" % (leg["sid"], d))
+        return out
+
+    time.sleep(PRIME_SETTLE)
+    drift = _check_drift()
+    if drift:
+        # 使能瞬间的重力下垂：重新钉住当前值，再给一轮稳定时间
+        print("[arm_ctrl] prime drift %s -> re-pin & settle again" % ", ".join(drift), flush=True)
+        for leg in legs:
+            cur = (_motor(leg["sid"]) or {}).get("pos_raw")
+            if cur is None:
+                continue
+            leg["q0"] = int(cur)
+            leg["delta"] = leg["target"] - leg["q0"]
+            motor_monitor.wait_result(motor_monitor.submit(
+                {"op": "goal", "id": leg["sid"], "pos": leg["q0"]}), timeout=3.0)
+        time.sleep(PRIME_SETTLE)
+        drift = _check_drift()
+    if drift:
+        return {"ok": False, "error": "prime drift: " + ", ".join(drift)}
+
+    ref = plan7(dmax) if dmax > 0 else [0.0]
+    span = ref[-1] or 1.0
+    alpha = [s / span for s in ref]
+    job = {"legs": legs, "alpha": alpha, "dt": SAMPLE_DT}
+    _ensure_worker()
+    with _lock:
+        _job = job
+        _state.update({
+            "moving": True, "joint": "Joint_1..5", "motor": None,
+            "start_raw": legs[0]["q0"], "target_raw": legs[0]["target"],
+            "target_deg": None, "samples": len(alpha), "sent": 0,
+            "error": "", "last_ts": time.time(),
+            "moves": _state["moves"] + 1,
+        })
+    print("[arm_ctrl] move_all dmax=%.1f deg points=%d duration=%.2fs"
+          % (dmax / COUNTS_PER_DEG, len(alpha), (len(alpha) - 1) * SAMPLE_DT), flush=True)
+    return {"ok": True, "points": len(alpha),
+            "duration": round((len(alpha) - 1) * SAMPLE_DT, 2),
+            "limit": prime_limit,
+            "legs": [{"joint": l["joint"], "motor": l["sid"], "start_raw": l["q0"],
+                      "target_raw": l["target"], "target_deg": l["deg"]} for l in legs]}
 
 
 def get_state():

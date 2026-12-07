@@ -45,17 +45,41 @@ _cmd_q = collections.deque()
 _cmd_lock = threading.Lock()
 _limits = {}
 _last_write = {"ts": 0.0, "ok": None, "error": "", "cmd": None, "count": 0}
+QUEUE_CAP = 64
+_seq = 0
+_results = {}
+_probe = {}
 
 
 def submit(cmd):
     """提交一条写指令（非阻塞，由采集线程在读间隙执行）。
     {"op": "move",   "id": 6, "pos": 2021, "speed": 300, "acc": 20, "limit": 500}
     {"op": "torque", "id": 6, "on": False}
+    返回 seq，可用 wait_result(seq) 等执行结果。
     """
+    global _seq
     with _cmd_lock:
-        if len(_cmd_q) >= 16:
-            _cmd_q.popleft()
-        _cmd_q.append(dict(cmd))
+        if len(_cmd_q) >= QUEUE_CAP:
+            # 队列满时只丢最旧的「普通目标点」；params/torque/probe 这类结构化指令不能丢
+            idx = next((i for i, c in enumerate(_cmd_q) if c.get("op") == "goal"), 0)
+            _cmd_q.pop(idx)
+        _seq += 1
+        c = dict(cmd)
+        c["seq"] = _seq
+        _cmd_q.append(c)
+        return _seq
+
+
+def wait_result(seq, timeout=3.0):
+    """等待某条指令的执行结果；超时返回 ok=False。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with _cmd_lock:
+            r = _results.get(seq)
+        if r:
+            return {"ok": r[0], "error": r[1], "op": r[2]}
+        time.sleep(0.01)
+    return {"ok": False, "error": "timeout waiting cmd %s" % seq, "op": None}
 
 
 def last_write():
@@ -66,7 +90,11 @@ def last_write():
 def _record(ok, error, cmd):
     with _cmd_lock:
         _last_write.update({"ts": time.time(), "ok": ok, "error": error,
-                            "cmd": cmd, "count": _last_write["count"] + 1})
+                            "cmd": cmd, "seq": cmd.get("seq"),
+                            "count": _last_write["count"] + 1})
+        _results[cmd.get("seq")] = (bool(ok), error, cmd.get("op"))
+        while len(_results) > 256:
+            _results.pop(next(iter(_results)))
 
 
 def _ensure_limits(ph, pkt, sid):
@@ -121,6 +149,22 @@ def _exec_cmd(ph, pkt, cmd):
         pos = max(lo, min(hi, int(cmd["pos"])))
         if not w2(ADDR_GOAL_POS, pos):
             return False, "write goal failed"
+        return True, ""
+    if op == "probe":
+        # 只读回寄存器，用于诊断「有扭矩但不走」这类问题
+        regs = (("mode", ADDR_MODE, 1), ("torque", ADDR_TORQUE, 1),
+                ("acc", ADDR_ACC, 2), ("goal", ADDR_GOAL_POS, 2),
+                ("speed", ADDR_SPEED, 2), ("limit", ADDR_TORQUE_LIMIT, 2),
+                ("min_angle", ADDR_MIN_ANGLE, 2), ("max_angle", ADDR_MAX_ANGLE, 2))
+        out = {}
+        for name, addr, n in regs:
+            if n == 1:
+                v, r, _ = pkt.read1ByteTxRx(ph, sid, addr)
+            else:
+                v, r, _ = pkt.read2ByteTxRx(ph, sid, addr)
+            out[name] = int(v) if r == COMM_SUCCESS else None
+        with _cmd_lock:
+            _probe[sid] = out
         return True, ""
     if op != "move":
         return False, f"unknown op {op}"
@@ -182,6 +226,7 @@ def get_state():
         st["motors"] = [dict(m) for m in _state["motors"]]
         if st["ts"]:
             st["age"] = round(time.time() - st["ts"], 2)
+        st["probe"] = {k: dict(v) for k, v in _probe.items()}
         return st
 
 
