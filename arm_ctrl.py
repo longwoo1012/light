@@ -48,7 +48,7 @@ V_MAX = 30.0 * COUNTS_PER_DEG      # 30 deg/s
 A_MAX = 150.0 * COUNTS_PER_DEG     # 150 deg/s^2
 J_MAX = 600.0 * COUNTS_PER_DEG     # 600 deg/s^3
 SAMPLE_DT = 0.01                   # 轨迹采样步长
-TICK = 0.05                        # 下发节拍
+TICK = 0.006                       # 下发轮询节拍（轨迹点按采样时刻对齐）
 MAX_STEP_DEG = float(os.environ.get("ARM_CTRL_MAX_STEP_DEG", "120"))
 # 使能阶段的稳定窗口：5V 供电下 30% 力矩撑不住当前姿态，会先下垂再被拉回，
 # 所以使能力矩取 max(limit, PRIME_LIMIT_MIN)，并给足稳定时间再判定 drift。
@@ -195,31 +195,53 @@ def _worker():
         with _lock:
             job = _job
         if job is None:
-            time.sleep(0.02)
+            time.sleep(0.005)
             continue
-        t0 = time.time()
+        dt = float(job["dt"])
         n = len(job["alpha"])
+        legs = job["legs"]
+        try:
+            motor_monitor.metrics_reset()
+        except Exception:
+            pass
+        t0 = time.time()
         last = -1
         while True:
             with _lock:
                 if _job is not job:
                     break
-            idx = min(n - 1, int((time.time() - t0) / job["dt"]))
+            idx = min(n - 1, int((time.time() - t0) / dt))
             if idx != last:
                 a = job["alpha"][idx]
-                for leg in job["legs"]:
-                    motor_monitor.submit({"op": "goal", "id": leg["sid"],
-                                          "pos": int(round(leg["q0"] + leg["delta"] * a))})
+                motor_monitor.submit({"op": "goal_sync", "goals": [
+                    {"id": leg["sid"], "pos": int(round(leg["q0"] + leg["delta"] * a))}
+                    for leg in legs]})
                 last = idx
                 with _lock:
                     _state["sent"] = last + 1
             if idx >= n - 1:
                 break
-            time.sleep(TICK)
+            # 对齐到下一个采样时刻，避免 sleep 抖动累积成丢点
+            ahead = t0 + (idx + 1) * dt - time.time()
+            if ahead > 0.001:
+                time.sleep(ahead)
+        # 轨迹结束：丢掉未执行的旧点（历史上正是它们让终点过冲后再回落），再钉一次精确终点
+        dropped = -1
+        try:
+            dropped = motor_monitor.flush()
+            motor_monitor.submit({"op": "goal_sync", "goals": [
+                {"id": leg["sid"], "pos": int(leg["target"])} for leg in legs]})
+        except Exception as e:
+            print("[arm_ctrl] final pin failed: %s" % e, flush=True)
         with _lock:
             if _job is job:
                 _job = None
                 _state.update({"moving": False, "last_ts": time.time()})
+        try:
+            link = motor_monitor.metrics()
+        except Exception:
+            link = {}
+        print("[arm_ctrl] worker done sent=%d dropped=%s link=%s" % (last + 1, dropped, link), flush=True)
 
 
 def enable(ids, on=True):
@@ -608,6 +630,10 @@ def move_all(targets, limit=None):
     span = ref[-1] or 1.0
     alpha = [s / span for s in ref]
     job = {"legs": legs, "alpha": alpha, "dt": SAMPLE_DT}
+    try:
+        motor_monitor.flush()      # 清掉上一次遗留的目标点，避免起步先串到旧位置
+    except Exception:
+        pass
     _ensure_worker()
     with _lock:
         _job = job
@@ -866,6 +892,10 @@ def get_state():
         st = dict(_state)
         st["enabled"] = dict(_state["enabled"])
     st["params"] = {"mode": MODE, "acc": ACC, "speed": SPEED, "torque_limit": TORQUE_LIMIT}
+    try:
+        st["link"] = motor_monitor.metrics()
+    except Exception:
+        st["link"] = {}
     st["joints"] = list(ARM_JOINTS)
     try:
         lw = motor_monitor.last_write()

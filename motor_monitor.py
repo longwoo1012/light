@@ -19,6 +19,11 @@ import threading
 import time
 import collections
 
+try:
+    from scservo_sdk import GroupSyncWrite
+except Exception:      # SDK 版本差异时退化为逐条写
+    GroupSyncWrite = None
+
 PORT = os.environ.get("MOTOR_PORT", "/dev/ttyACM0")
 BAUD = int(os.environ.get("MOTOR_BAUD", "1000000"))
 IDS = [int(x) for x in os.environ.get("MOTOR_IDS", "1,2,3,4,5,6").split(",") if x.strip()]
@@ -50,6 +55,11 @@ _seq = 0
 _results = {}
 _probe = {}
 
+# ---- 下发链路指标：每包同步写的批次/间隔/队列深度，用来验证「多轴同步 + 实时」 ----
+_wm = {"batches": 0, "last_ts": 0.0, "gap_sum": 0.0, "gaps": 0,
+       "max_gap_ms": 0.0, "queue_max": 0, "servos": 0}
+_sw = {"ph": None, "obj": None}
+
 
 def submit(cmd):
     """提交一条写指令（非阻塞，由采集线程在读间隙执行）。
@@ -61,7 +71,8 @@ def submit(cmd):
     with _cmd_lock:
         if len(_cmd_q) >= QUEUE_CAP:
             # 队列满时只丢最旧的「普通目标点」；params/torque/probe 这类结构化指令不能丢
-            idx = next((i for i, c in enumerate(_cmd_q) if c.get("op") == "goal"), 0)
+            idx = next((i for i, c in enumerate(_cmd_q)
+                        if c.get("op") in ("goal", "goal_sync")), 0)
             _cmd_q.pop(idx)
         _seq += 1
         c = dict(cmd)
@@ -97,6 +108,43 @@ def _record(ok, error, cmd):
             _results.pop(next(iter(_results)))
 
 
+def metrics_reset():
+    with _cmd_lock:
+        _wm.update({"batches": 0, "last_ts": 0.0, "gap_sum": 0.0, "gaps": 0,
+                    "max_gap_ms": 0.0, "queue_max": 0, "servos": 0})
+    return metrics()
+
+
+def metrics():
+    with _cmd_lock:
+        d = dict(_wm)
+    d["avg_gap_ms"] = round(d["gap_sum"] / d["gaps"], 2) if d["gaps"] else 0.0
+    d.pop("gap_sum", None)
+    d["hz"] = round(1000.0 / d["avg_gap_ms"], 1) if d["avg_gap_ms"] else 0.0
+    return d
+
+
+def flush():
+    """丢弃队列中尚未执行的写指令（轨迹切换/结束时用，避免旧点继续生效）。"""
+    n = 0
+    with _cmd_lock:
+        while _cmd_q:
+            c = _cmd_q.popleft()
+            n += 1
+            _results[c.get("seq")] = (False, "flushed", c.get("op"))
+    return n
+
+
+def _sync_writer(ph, pkt):
+    """复用同一个 GroupSyncWrite（目标位置 2 字节），避免每点重建。"""
+    if GroupSyncWrite is None:
+        return None
+    if _sw["ph"] is not ph or _sw["obj"] is None:
+        _sw["ph"] = ph
+        _sw["obj"] = GroupSyncWrite(ph, pkt, ADDR_GOAL_POS, 2)
+    return _sw["obj"]
+
+
 def _ensure_limits(ph, pkt, sid):
     if sid in _limits:
         return _limits[sid]
@@ -111,7 +159,7 @@ def _ensure_limits(ph, pkt, sid):
 
 def _exec_cmd(ph, pkt, cmd):
     from scservo_sdk import COMM_SUCCESS
-    sid = int(cmd["id"])
+    sid = int(cmd.get("id", -1))       # goal_sync 是批量指令，没有单个 id
     op = cmd.get("op")
 
     def w1(addr, val):
@@ -142,6 +190,42 @@ def _exec_cmd(ph, pkt, cmd):
         for ok, what in seq:
             if not ok:
                 return False, f"write {what} failed"
+        return True, ""
+    if op == "goal_sync":
+        # 一帧广播同步写：多个关节的目标位置同时送达，电机在同一节拍更新
+        goals = cmd.get("goals") or []
+        if not goals:
+            return False, "goal_sync without goals"
+        sw = _sync_writer(ph, pkt)
+        if sw is None:
+            for g in goals:
+                ok, err = _exec_cmd(ph, pkt, {"op": "goal", "id": g["id"], "pos": g["pos"]})
+                if not ok:
+                    return ok, err
+        else:
+            sw.clearParam()
+            for g in goals:
+                gsid = int(g["id"])
+                lo, hi = _ensure_limits(ph, pkt, gsid)
+                pos = max(lo, min(hi, int(g["pos"]))) & 0xFFFF
+                sw.addParam(gsid, [pos & 0xFF, (pos >> 8) & 0xFF])
+            r = sw.txPacket()
+            if r != COMM_SUCCESS:
+                return False, "sync write failed (%s)" % r
+        now = time.time()
+        with _cmd_lock:
+            if _wm["last_ts"]:
+                gap = (now - _wm["last_ts"]) * 1000.0
+                _wm["gaps"] += 1
+                _wm["gap_sum"] += gap
+                if gap > _wm["max_gap_ms"]:
+                    _wm["max_gap_ms"] = gap
+            _wm["last_ts"] = now
+            _wm["batches"] += 1
+            _wm["servos"] = len(goals)
+            q = len(_cmd_q)
+            if q > _wm["queue_max"]:
+                _wm["queue_max"] = q
         return True, ""
     if op == "goal":
         # 只写目标位置（轨迹点由 arm_ctrl 逐个下发）
@@ -191,6 +275,27 @@ def _drain_cmds(ph, pkt, out):
             cmd = _cmd_q.popleft() if _cmd_q else None
         if cmd is None:
             return
+        if cmd.get("op") == "goal_sync":
+            # 批量指令没有单个 id：逐个校验目标电机，再整包下发
+            goals = cmd.get("goals") or []
+            bad = []
+            for g in goals:
+                m = out.get(int(g.get("id", -1))) or {}
+                if not m.get("online"):
+                    bad.append("M%s offline" % g.get("id"))
+                elif (m.get("temp") or 0) >= SAFE_TEMP_C:
+                    bad.append("M%s temp %sC" % (g.get("id"), m.get("temp")))
+                elif (m.get("volt") or 9.0) < SAFE_VOLT_V:
+                    bad.append("M%s volt %sV" % (g.get("id"), m.get("volt")))
+            if bad:
+                _record(False, ", ".join(bad), cmd)
+                continue
+            try:
+                ok, err = _exec_cmd(ph, pkt, cmd)
+            except Exception as e:
+                ok, err = False, str(e)
+            _record(ok, err, cmd)
+            continue
         sid = int(cmd.get("id", -1))
         m = out.get(sid) or {}
         if not m.get("online"):
@@ -209,6 +314,7 @@ def _drain_cmds(ph, pkt, out):
         _record(ok, err, cmd)
 
 RATE_HZ = 10.0         # 状态块刷新率
+CMD_HZ = 200.0         # 命令通道节拍：轨迹点 5ms 内必被下发
 CUR_EVERY = 5          # 电流每 5 个周期读一次（2 Hz），避免总线被读请求塞满
 
 _lock = threading.Lock()
@@ -299,33 +405,41 @@ def _loop():
     out = {i: {"id": i, "online": False} for i in IDS}
     tick = 0
     fails = 0
-    period = 1.0 / RATE_HZ
+    cmd_period = 1.0 / CMD_HZ
+    read_period = 1.0 / RATE_HZ
+    next_read = 0.0
     while True:
         t0 = time.time()
         try:
             if ph is None:
                 ph, pkt, gsr = _open()
                 print(f"[motor] port opened {PORT} @ {BAUD}, ids={IDS}", flush=True)
-            tick += 1
-            online = _read_round(ph, pkt, gsr, tick, out)
+                next_read = 0.0
+            # 命令优先：每个 tick 都排空写指令，轨迹点不再被状态读挤到 10Hz
             _drain_cmds(ph, pkt, out)
-            fails = 0 if online else fails + 1
-            with _lock:
-                _state.update({
-                    "ok": online > 0,
-                    "ts": time.time(),
-                    "errors": fails,
-                    "error": "" if online else "no motor responded",
-                    "motors": [dict(out[i]) for i in IDS],
-                })
-            if fails >= 20:      # 连续 20 轮（约 2s）全离线 -> 重开串口
-                print("[motor] no response 20 rounds, reopening port", flush=True)
-                try:
-                    ph.closePort()
-                except Exception:
-                    pass
-                ph = pkt = gsr = None
-                fails = 0
+            if time.time() >= next_read:
+                tick += 1
+                online = _read_round(ph, pkt, gsr, tick, out)
+                next_read = time.time() + read_period
+                fails = 0 if online else fails + 1
+                with _lock:
+                    _state.update({
+                        "ok": online > 0,
+                        "ts": time.time(),
+                        "errors": fails,
+                        "error": "" if online else "no motor responded",
+                        "motors": [dict(out[i]) for i in IDS],
+                    })
+                if fails >= 20:      # 连续 20 轮（约 2s）全离线 -> 重开串口
+                    print("[motor] no response 20 rounds, reopening port", flush=True)
+                    try:
+                        ph.closePort()
+                    except Exception:
+                        pass
+                    ph = pkt = gsr = None
+                    _sw["ph"] = None
+                    _sw["obj"] = None
+                    fails = 0
         except Exception as e:
             with _lock:
                 _state.update({"ok": False, "ts": time.time(), "error": str(e)})
@@ -336,10 +450,12 @@ def _loop():
             except Exception:
                 pass
             ph = pkt = gsr = None
+            _sw["ph"] = None
+            _sw["obj"] = None
             time.sleep(2.0)
         dt = time.time() - t0
-        if dt < period:
-            time.sleep(period - dt)
+        if dt < cmd_period:
+            time.sleep(cmd_period - dt)
 
 
 def start():

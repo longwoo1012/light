@@ -32,6 +32,9 @@
 | 语音识别字幕（paraformer） | 已上线 | 画面底部 / `/asr` |
 | 语音动作模式（唤醒 + 指令控夹爪） | 已上线 | `/voice` |
 | MJPEG 推流 / 单帧快照 / 统计接口 | 已上线 | `/stream` `/snapshot` `/stats` |
+| 关节运动 MoveJ（七段插值，五轴同步） | 已上线 | `/arm_ctrl/movej` `/arm_ctrl/move` |
+| 任务编排（多段 MoveJ + 夹爪 + 停留） | 已上线 | `/arm_ctrl/tasks` `/arm_ctrl/task` |
+| 多轴同步下发（100 Hz 广播同步写） | 已上线 | `/arm_ctrl/state` 的 `link` 字段 |
 
 ---
 
@@ -137,10 +140,15 @@
 | `/voice/say?text=老灯老灯` | 注入文本走一遍匹配链路（调试用，会真实驱动电机） |
 | `/joints` | 关节角度 + 六路电机实时值（J1–J5、J6/J7 夹爪） |
 | `/arm/` | Light Arm Studio 三维网页（`light_urdf/web/`） |
-| `/arm_ctrl/state` | 关节控制状态：使能位、运动中关节、目标角、下发点数 |
+| `/arm_ctrl/state` | 关节控制状态：使能位、运动中关节、目标角、下发点数 + `task`（任务进度）+ `link`（下发链路指标） |
 | `/arm_ctrl/enable` | POST `{"ids":[1,2,3,4,5],"on":true}` 使能/去使能 |
 | `/arm_ctrl/move` | POST `{"joint":"Joint_1","deg":30}` 七段插值运动到目标角 |
-| `/arm_ctrl/stop` | POST，停止当前运动 |
+| `/arm_ctrl/movej` | POST `{"name":"home"}` 或 `{"targets":{...}}`，五轴同步 MoveJ 到命名位姿 |
+| `/arm_ctrl/home` | GET 列出已记录位姿；POST `{"name":"home"}` 把当前姿态记录为位姿 |
+| `/arm_ctrl/tasks` | GET 任务定义 + 当前任务状态（`state`） |
+| `/arm_ctrl/task` | POST `{"name":"grasp"}` 执行任务；加 `"dry_run":true` 只做预演不下发 |
+| `/arm_ctrl/probe` | POST `{"id":2}` 读单个电机参数 |
+| `/arm_ctrl/stop` | POST，停止当前运动 / 中止任务 |
 
 ---
 
@@ -158,6 +166,47 @@
 
 ---
 
+## 八、任务编排与多轴同步下发
+
+### 命名位姿与任务
+
+- **位姿文件**：`<name>.json`（`home`、`home_waypoint1`、`task_angry`、`task_grasp_waypoint1`、`task_pregrasp`、`task_grasp`），记录五轴关节角、`raw` 计数与夹爪状态
+- **任务定义**：`tasks.json`，步骤可以写字符串，也可以写 `{"pose": 位姿名, "dwell": 停留秒数, "gripper": open|close|auto}`
+- **MoveJ**：起点取**执行时电机的实际角度**（不是上一段的规划终点），五轴用同一条七段插值曲线同步运动到目标
+- **内置任务**：
+
+| 任务 | 链路 |
+|---|---|
+| `angry` | 当前 → `home_waypoint1` → `task_angry` |
+| `go_home` | 当前 → `task_grasp_waypoint1` → `home_waypoint1` → `home` |
+| `grasp` | `home` → `home_waypoint1` → `task_grasp_waypoint1` → `task_pregrasp`（张开、停 1 s）→ `task_grasp`（夹紧） |
+
+- **夹爪与任务**：任务期间手势被锁住（`gripper.set_task_lock`），不会把夹住的东西放掉；任务来源的夹爪姿态与语音一样**保持扭矩**，不会被「无手势超时」松掉
+- **细节**：目标位移为 0 的段自动跳过 MoveJ；每段结束后清空指令队列并重钉一次精确终点，避免残留旧目标点造成过冲回落
+- **预演**：`POST /arm_ctrl/task {"name":"grasp","dry_run":true}` 只算每段行程、点数、耗时与是否超单步限幅，不下发任何指令
+
+### 下发链路（多轴同步）
+
+| 项目 | 实现 |
+|---|---|
+| 下发方式 | `INST_SYNC_WRITE` 广播，5 个关节的目标位置在**同一帧**送达，电机同节拍更新 |
+| 命令通道 | 200 Hz 排空写指令队列，不再被 10 Hz 的状态轮询挤掉 |
+| 采样对齐 | 轨迹点对齐到采样时刻，不累积 `sleep` 抖动 |
+| 规划频率 | 100 Hz（`SAMPLE_DT = 10 ms`） |
+
+实测（`/arm_ctrl/state` 的 `link` 字段，两段真实运动）：
+
+```
+movej home_waypoint1  实测 1.34 s / 计划 1.30 s
+  batches=131  avg_gap=10.01 ms  max_gap=13.02 ms  hz=99.9  servos=5  queue_max=0
+movej home            实测 1.14 s / 计划 1.13 s
+  batches=114  avg_gap=10.01 ms  max_gap=14.32 ms  hz=99.9  servos=5  queue_max=0
+```
+
+改之前每 100 ms 才下发一批，且 5 个关节逐个串行写并等回执 —— 这就是「不同步 / 不实时」的来源。
+
+---
+
 ## 目录结构
 
 ```
@@ -166,12 +215,15 @@ gemini335-gesture/
 ├── gesture_server.py       主服务：三线程推流 + 骨骼叠加 + 字幕 + 全部 HTTP 端点
 ├── gesture_rules.py        21 点手势几何判据（纯规则）
 ├── asr_worker.py           常驻 ASR：DJI Mic → 16k → paraformer / asr.hbm → 文本
-├── motor_monitor.py        飞特 HD1910M 六路只读遥测 + 串口写队列
+├── motor_monitor.py        飞特 HD1910M 六路遥测 + 串口写队列（广播同步写 + 200 Hz 命令通道 + 链路指标）
 ├── gripper.py              手势/语音 → 夹爪（含扭矩保持与空闲释放）
 ├── voice_cmd.py            语音动作模式：唤醒词、指令匹配、拼音容错
 ├── gripper_config.json     夹爪角度/速度/扭矩配置
 ├── arm_ctrl.py             关节运动：七段插值规划 + 使能/去使能 + HTTP 控制
 ├── joint_map.json          URDF 关节 ↔ 电机寄存器映射（sign / offset / clamp）
+├── tasks.json              任务定义（angry / go_home / grasp）
+├── home.json 等            命名位姿记录（关节角 + raw 计数 + 夹爪状态）
+├── gripper_config.json     夹爪角度/速度/扭矩配置
 ├── light_urdf/             URDF 模型与 Light Arm Studio 网页（web/）
 ├── orbbec_sdk/             Orbbec SDK（lib/ 与 tests/，RUNPATH 已指向本项目 lib）
 ├── gestures/
@@ -234,15 +286,17 @@ bash gestures/v0.1/rollback.sh
 | v0.3 | 换 paraformer + P0/P1/P2 优化（拼接对齐、字幕淡出、抗噪） |
 | v0.4 | 电机遥测面板 + 手势驱动夹爪（张开手掌 / 握拳） |
 | v0.5 | 语音动作模式 + Light Arm Studio 三维可视化 + 实时关节回显 + 关节控制模式（七段插值，mode 0） |
+| v0.6 | MoveJ + 命名位姿 + 任务编排（angry / go_home / grasp，含夹爪开合与停留）+ 多轴同步下发（100 Hz 广播同步写） |
 
 ---
 
 ## 已知限制
 
-- 动作模式 15 秒无指令自动退出；退出后夹爪交回手势控制，不会保留语音设定的姿态
+- 动作模式 15 秒无指令自动退出；退出后夹爪交回手势控制（语音/任务下发的姿态在任务或语音保持期内不被手势改写）
 - 短指令 `生气` / `开心` 是子串匹配，「我现在很开心」这类句子在动作模式内也会触发
 - 语音识别依赖麦克风电平：若 `Mic Capture Switch` 被静音（ALSA `numid=2`），ASR 会在底噪上产生幻觉文本；排查用 `amixer -c 1 contents`，恢复用 `amixer -c 1 cset numid=2 1`
 - 板端无默认路由时外网不通；pip 依赖走 `wheels/` 离线安装，GitHub 推送需经本机中转
 - `sdk_shm_grabber` 的 RUNPATH 由 patchelf 指向 `orbbec_sdk/lib`；重新编译或用 rollback 覆盖二进制后需重新设置
 - 所有脚本按自身位置推导路径，整个目录搬走无需改脚本
-- 关节控制力矩上限只有 10%（`torque_limit 100`）：mode 0 下 1 号关节实测回位停偏约 0.7°，疑似力矩不足或机械间隙，尚未定论
+- 关节控制参数固定为 `mode 0` / `acc 50` / `speed 50` / `torque_limit 300`；mode 0 下 1 号关节回位停偏约 0.7°，疑似力矩或机械间隙，尚未定论
+- 伺服内部 `speed 50` / `acc 50` 限速会让跟随略微滞后：J4 在停止瞬间与目标差约 4°，之后收敛（轨迹本身已限速，可放宽该寄存器换取更紧的跟随）
