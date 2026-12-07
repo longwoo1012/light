@@ -19,6 +19,10 @@
     "grasp": {
       "steps": [
         {
+          "gripper": "open",
+          "dwell": 0.3
+        },
+        {
           "pose": "home"
         },
         {
@@ -37,7 +41,43 @@
           "gripper": "close"
         }
       ],
-      "note": "home -> home_waypoint1 -> task_grasp_waypoint1 -> task_pregrasp（张开、停留1s）-> task_grasp（夹紧）"
+      "note": "开头先张开夹爪 0.3s；home -> home_waypoint1 -> task_grasp_waypoint1 -> task_pregrasp（张开、停留1s）-> task_grasp（夹紧）"
+    },
+    "grasp_home": {
+      "steps": [
+        {
+          "gripper": "open",
+          "dwell": 0.3
+        },
+        {
+          "pose": "home"
+        },
+        {
+          "pose": "home_waypoint1"
+        },
+        {
+          "pose": "task_grasp_waypoint1"
+        },
+        {
+          "pose": "task_pregrasp",
+          "gripper": "open",
+          "dwell": 1.0
+        },
+        {
+          "pose": "task_grasp",
+          "gripper": "close"
+        },
+        {
+          "pose": "task_grasp_waypoint1"
+        },
+        {
+          "pose": "home_waypoint1"
+        },
+        {
+          "pose": "home"
+        }
+      ],
+      "note": "开头先张开夹爪 0.3s；抓取 + 回 home 同一工作流：grasp 的 5 段后接 go_home 的 3 段，夹爪保持夹紧"
     }
   }
 }

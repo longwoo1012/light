@@ -109,15 +109,17 @@
 | `老灯老灯` | 唤醒，进入动作模式（15 s 无指令自动退出并松扭矩） |
 | `打开夹爪` / `张口爪子` 等 | 张开 177.6° |
 | `夹爪关闭` / `夹紧` 等 | 夹紧 140.0° |
-| `生气` | 同「打开夹爪」→ 张开 |
-| `开心` | 同「夹爪关闭」→ 夹紧 |
+| `生气` | 执行 `angry` 任务（→ `home_waypoint1` → `task_angry`） |
+| `开心` | 执行 `go_home` 任务（→ `task_grasp_waypoint1` → `home_waypoint1` → `home`） |
+| `抓取` / `抓去` | 执行 `grasp_home` 任务：先张开夹爪 → 抓取 → 自动回 `home` |
+| `礼物` / `里物` | 同上（同义关键词，等价于「抓取」） |
 | `退出动作` | 立即退出并释放扭矩 |
 
 匹配机制（`voice_cmd.py`）：
 
 - **拼音级容错**：内置同音映射（夹/家/加、爪/抓/找、张/长/章 …），ASR 把「夹爪」转成「家长」「家装」也能命中
 - 长指令用「字面相似度 + 拼音相似度」取大者，并要求至少命中 3 个音节
-- 短指令（`生气` / `开心`）用拼音归一后的**连续子串**匹配，不做模糊扩展，避免日常口语误触发
+- 短指令（`生气` / `开心` / `抓取` / `礼物` 等）用拼音归一后的**连续子串**匹配，不做模糊扩展，避免日常口语误触发
 - 指令只在动作模式内生效；动作模式超时或退出后，夹爪交回手势控制
 
 ## 六、HTTP 接口
@@ -172,6 +174,7 @@
 
 - **位姿文件**：`<name>.json`（`home`、`home_waypoint1`、`task_angry`、`task_grasp_waypoint1`、`task_pregrasp`、`task_grasp`），记录五轴关节角、`raw` 计数与夹爪状态
 - **任务定义**：`tasks.json`，步骤可以写字符串，也可以写 `{"pose": 位姿名, "dwell": 停留秒数, "gripper": open|close|auto}`
+- **纯夹爪步骤**：写成 `{"gripper": "open", "dwell": 0.3}`（不含 `pose`）时只下发夹爪动作、不移动，用于任务开头先张开；预演与进度里显示为 `gripper:open`
 - **MoveJ**：起点取**执行时电机的实际角度**（不是上一段的规划终点），五轴用同一条七段插值曲线同步运动到目标
 - **内置任务**：
 
@@ -179,7 +182,8 @@
 |---|---|
 | `angry` | 当前 → `home_waypoint1` → `task_angry` |
 | `go_home` | 当前 → `task_grasp_waypoint1` → `home_waypoint1` → `home` |
-| `grasp` | `home` → `home_waypoint1` → `task_grasp_waypoint1` → `task_pregrasp`（张开、停 1 s）→ `task_grasp`（夹紧） |
+| `grasp` | `gripper:open`（先张开 0.3 s）→ `home` → `home_waypoint1` → `task_grasp_waypoint1` → `task_pregrasp`（张开、停 1 s）→ `task_grasp`（夹紧） |
+| `grasp_home` | `gripper:open` → 同 `grasp` 五段 → 接着 `task_grasp_waypoint1` → `home_waypoint1` → `home`（抓取与回位同一工作流，夹爪全程保持夹紧） |
 
 - **夹爪与任务**：任务期间手势被锁住（`gripper.set_task_lock`），不会把夹住的东西放掉；任务来源的夹爪姿态与语音一样**保持扭矩**，不会被「无手势超时」松掉
 - **细节**：目标位移为 0 的段自动跳过 MoveJ；每段结束后清空指令队列并重钉一次精确终点，避免残留旧目标点造成过冲回落
@@ -287,6 +291,7 @@ bash gestures/v0.1/rollback.sh
 | v0.4 | 电机遥测面板 + 手势驱动夹爪（张开手掌 / 握拳） |
 | v0.5 | 语音动作模式 + Light Arm Studio 三维可视化 + 实时关节回显 + 关节控制模式（七段插值，mode 0） |
 | v0.6 | MoveJ + 命名位姿 + 任务编排（angry / go_home / grasp，含夹爪开合与停留）+ 多轴同步下发（100 Hz 广播同步写） |
+| v0.7 | 语音「抓取 / 礼物」接入 `grasp_home`（抓取后自动回 home）；任务支持纯夹爪步骤，`grasp` / `grasp_home` 执行前统一先张开夹爪 |
 
 ---
 
@@ -299,4 +304,5 @@ bash gestures/v0.1/rollback.sh
 - `sdk_shm_grabber` 的 RUNPATH 由 patchelf 指向 `orbbec_sdk/lib`；重新编译或用 rollback 覆盖二进制后需重新设置
 - 所有脚本按自身位置推导路径，整个目录搬走无需改脚本
 - 关节控制参数固定为 `mode 0` / `acc 50` / `speed 50` / `torque_limit 300`；mode 0 下 1 号关节回位停偏约 0.7°，疑似力矩或机械间隙，尚未定论
+- 到位精度受保持力矩限制：实测 `angry` / `go_home` / `grasp_home` 收尾时 J1、J3 残留 2–3.7° 下垂（记录点 vs 实测），属重力沉降，不是轨迹误差
 - 伺服内部 `speed 50` / `acc 50` 限速会让跟随略微滞后：J4 在停止瞬间与目标差约 4°，之后收敛（轨迹本身已限速，可放宽该寄存器换取更紧的跟随）

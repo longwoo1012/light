@@ -690,8 +690,6 @@ def _norm_step(s):
         return {"pose": s, "dwell": 0.0, "gripper": None}
     if isinstance(s, dict):
         pose = s.get("pose") or s.get("name")
-        if not pose:
-            return None
         try:
             dwell = max(0.0, float(s.get("dwell") or 0.0))
         except (TypeError, ValueError):
@@ -700,6 +698,9 @@ def _norm_step(s):
         gp = str(gp).strip().lower() if gp else None
         if gp not in (None, "open", "close", "auto"):
             return None
+        if not pose:
+            # 纯夹爪步骤：不移动，只下发 open/close（用于任务开头先张开）
+            return {"pose": None, "dwell": dwell, "gripper": gp} if gp in ("open", "close") else None
         return {"pose": str(pose), "dwell": dwell, "gripper": gp}
     return None
 
@@ -748,7 +749,7 @@ def _task_steps(name):
         if n is None:
             return None, {"ok": False, "error": "bad step in task %s: %r" % (name, s)}
         steps.append(n)
-    missing = [x["pose"] for x in steps if not load_home(x["pose"]).get("ok")]
+    missing = [x["pose"] for x in steps if x["pose"] and not load_home(x["pose"]).get("ok")]
     if missing:
         return None, {"ok": False, "error": "missing pose files: %s" % ", ".join(missing)}
     return steps, spec
@@ -771,19 +772,20 @@ def preview_task(name):
     out = []
     total = 0.0
     for step in steps:
-        pose = load_home(step["pose"])["pose"]
         legs = []
         dmax = 0
-        for joint in ARM_JOINTS:
-            item = _item_for(joint)
-            target = deg_to_raw(item, pose["joints"][joint])
-            delta = target - cur[joint]
-            dmax = max(dmax, abs(delta))
-            legs.append({"joint": joint, "motor": int(item["motor"]),
-                         "start_deg": round(raw_to_deg(item, cur[joint]), 2),
-                         "target_deg": round(raw_to_deg(item, target), 2),
-                         "delta_deg": round(delta / COUNTS_PER_DEG, 2)})
-            cur[joint] = target
+        if step["pose"]:
+            pose = load_home(step["pose"])["pose"]
+            for joint in ARM_JOINTS:
+                item = _item_for(joint)
+                target = deg_to_raw(item, pose["joints"][joint])
+                delta = target - cur[joint]
+                dmax = max(dmax, abs(delta))
+                legs.append({"joint": joint, "motor": int(item["motor"]),
+                             "start_deg": round(raw_to_deg(item, cur[joint]), 2),
+                             "target_deg": round(raw_to_deg(item, target), 2),
+                             "delta_deg": round(delta / COUNTS_PER_DEG, 2)})
+                cur[joint] = target
         samples = plan7(dmax) if dmax > 0 else [0.0]
         dur = round((len(samples) - 1) * SAMPLE_DT, 2)
         total += dur + step["dwell"] + TASK_STEP_PAUSE
@@ -814,7 +816,7 @@ def run_task(name):
     threading.Thread(target=_task_worker, args=(name, list(steps)),
                      name="arm-task", daemon=True).start()
     return {"ok": True, "task": name, "async": True,
-            "steps": [x["pose"] for x in steps]}
+            "steps": [x["pose"] or ("gripper:%s" % x["gripper"]) for x in steps]}
 
 
 def _task_worker(name, steps):
@@ -833,15 +835,19 @@ def _task_worker(name, steps):
 
     for i, step in enumerate(steps):
         pose = step["pose"]
+        label = pose or ("gripper:%s" % step["gripper"])
         if _task_abort.is_set():
             return finish("aborted")
         with _task_lock:
             _task["index"] = i
-            _task["log"].append("%s start" % pose)
+            _task["log"].append("%s start" % label)
 
-        legs, err = _preview_legs([(j, load_home(pose)["pose"]["joints"][j]) for j in ARM_JOINTS])
-        if err:
-            return finish("step %s: %s" % (pose, err))
+        if pose:
+            legs, err = _preview_legs([(j, load_home(pose)["pose"]["joints"][j]) for j in ARM_JOINTS])
+            if err:
+                return finish("step %s: %s" % (pose, err))
+        else:
+            legs = []
         if legs and max(abs(l["delta"]) for l in legs) > 0:
             res = movej(name=pose)
             if not res.get("ok"):
@@ -856,7 +862,7 @@ def _task_worker(name, steps):
                 if time.time() - t0 > TASK_STEP_TIMEOUT:
                     return finish("step %s timeout" % pose)
                 time.sleep(0.05)
-        else:
+        elif pose:
             with _task_lock:
                 _task["log"].append("%s already at pose, skip MoveJ" % pose)
 
@@ -865,9 +871,9 @@ def _task_worker(name, steps):
             ok, gerr = gripper.command(kind, source="task")
             with _task_lock:
                 _task["log"].append("%s gripper %s %s"
-                                    % (pose, kind, "ok" if ok else gerr))
+                                    % (label, kind, "ok" if ok else gerr))
             if not ok:
-                return finish("step %s gripper %s: %s" % (pose, kind, gerr))
+                return finish("step %s gripper %s: %s" % (label, kind, gerr))
 
         if step["dwell"] > 0:
             t1 = time.time()
@@ -877,11 +883,11 @@ def _task_worker(name, steps):
                     return finish("aborted")
                 time.sleep(0.05)
             with _task_lock:
-                _task["log"].append("%s dwell %.1fs" % (pose, step["dwell"]))
+                _task["log"].append("%s dwell %.1fs" % (label, step["dwell"]))
 
         with _task_lock:
-            _task["done"].append(pose)
-            _task["log"].append("%s done" % pose)
+            _task["done"].append(label)
+            _task["log"].append("%s done" % label)
         if i < len(steps) - 1:
             time.sleep(TASK_STEP_PAUSE)
     finish("")

@@ -8,6 +8,7 @@
   夹爪关闭 / 关闭夹爪 / 夹紧 …     -> 夹爪夹紧（140.0°）
   生气                            -> 执行 angry 任务（home_waypoint1 -> task_angry）
   开心                            -> 执行 go_home 任务（task_grasp_waypoint1 -> home_waypoint1 -> home）
+  抓取 / 礼物                      -> 执行 grasp_home 任务（先张开夹爪，抓取 5 段 + 回 home 3 段，同一工作流）
   退出（退出动作 / 结束动作）      -> 立即退出动作模式并松扭矩
 
 触发方式：在 ASR 流式文本里做模糊匹配，命中即「消费」到该位置，
@@ -35,7 +36,9 @@ EXIT_VARIANTS = ("退出动作", "结束动作", "退出夹爪")
 
 # 短指令（2 字）：唤醒后直接触发机械臂任务（arm_ctrl.run_task）。
 # 只做拼音归一后的连续子串匹配，不做模糊滑窗，避免「很开心」之类误触发。
-TASK_SHORT = {"生气": "angry", "开心": "go_home"}
+TASK_SHORT = {"生气": "angry", "开心": "go_home",
+              "抓取": "grasp_home", "抓去": "grasp_home",
+              "礼物": "grasp_home", "里物": "grasp_home"}
 
 WAKE_THRESH = 0.70
 CMD_THRESH = 0.78
