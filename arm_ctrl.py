@@ -13,6 +13,7 @@
 import json
 import math
 import os
+import re
 import threading
 import time
 
@@ -22,6 +23,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 JOINT_MAP_PATH = os.path.join(HERE, "joint_map.json")
 TRAJ_PATH = os.path.join(HERE, "trajectories.json")
 HOME_PATH = os.path.join(HERE, "home.json")
+TASKS_PATH = os.path.join(HERE, "tasks.json")
+POSE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _pose_path(name):
+    """命名位姿文件：home -> home.json，其余 -> <name>.json（同目录）。"""
+    name = str(name or "home")
+    if not POSE_NAME_RE.match(name):
+        raise ValueError("illegal pose name: %r" % name)
+    return os.path.join(HERE, name + ".json")
 
 MODE = 0
 ACC = 50
@@ -43,6 +54,8 @@ MAX_STEP_DEG = float(os.environ.get("ARM_CTRL_MAX_STEP_DEG", "120"))
 PRIME_LIMIT_MIN = int(os.environ.get("ARM_PRIME_LIMIT_MIN", "500"))
 PRIME_SETTLE = float(os.environ.get("ARM_PRIME_SETTLE", "1.2"))
 PRIME_DRIFT_DEG = float(os.environ.get("ARM_PRIME_DRIFT_DEG", "3.0"))
+TASK_STEP_PAUSE = float(os.environ.get("ARM_TASK_STEP_PAUSE", "0.4"))
+TASK_STEP_TIMEOUT = float(os.environ.get("ARM_TASK_STEP_TIMEOUT", "60"))
 
 _lock = threading.RLock()
 _job = None
@@ -274,10 +287,14 @@ def move(joint, deg):
 
 def stop():
     global _job
+    _task_abort.set()
     with _lock:
         _job = None
         _state.update({"moving": False, "error": "", "last_ts": time.time()})
-    return {"ok": True, "state": get_state()}
+    with _task_lock:
+        if _task.get("running"):
+            _task.update({"running": False, "error": "aborted", "ts": time.time()})
+    return {"ok": True, "state": get_state(), "task": task_state()}
 
 
 def probe(ids=None):
@@ -321,7 +338,10 @@ def snapshot_pose():
 
 def record_home(name="home", path=None):
     """把当前电机实际角度记录成命名位姿文件（默认 home.json）。"""
-    p = path or HOME_PATH
+    try:
+        p = path or _pose_path(name)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
     pose, err = snapshot_pose()
     if err:
         return {"ok": False, "error": err}
@@ -346,7 +366,10 @@ def record_home(name="home", path=None):
 
 def load_home(name="home", path=None):
     """读命名位姿文件；缺失时返回 ok=False，不抛异常。"""
-    p = path or HOME_PATH
+    try:
+        p = path or _pose_path(name)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
     try:
         with open(p, "r", encoding="utf-8") as f:
             d = json.load(f) or {}
@@ -601,6 +624,144 @@ def move_all(targets, limit=None):
             "limit": prime_limit,
             "legs": [{"joint": l["joint"], "motor": l["sid"], "start_raw": l["q0"],
                       "target_raw": l["target"], "target_deg": l["deg"]} for l in legs]}
+
+
+# ---------------- 任务（多段 MoveJ 串接） ----------------
+_task_lock = threading.RLock()
+_task_abort = threading.Event()
+_task = {"name": "", "steps": [], "index": -1, "running": False,
+         "error": "", "ts": 0.0, "done": [], "log": []}
+
+
+def load_tasks():
+    try:
+        with open(TASKS_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f) or {}
+    except FileNotFoundError:
+        return {"ok": False, "error": "tasks.json 不存在", "tasks": {}}
+    except Exception as e:
+        return {"ok": False, "error": "tasks.json 读取失败: %s" % e, "tasks": {}}
+    tasks = d.get("tasks") if isinstance(d, dict) else None
+    if not isinstance(tasks, dict):
+        return {"ok": False, "error": "tasks.json 缺少 tasks 字段", "tasks": {}}
+    return {"ok": True, "path": TASKS_PATH, "tasks": tasks}
+
+
+def task_state():
+    with _task_lock:
+        st = dict(_task)
+        st["steps"] = list(_task["steps"])
+        st["done"] = list(_task["done"])
+        st["log"] = list(_task["log"])
+    return st
+
+
+def _task_steps(name):
+    t = load_tasks()
+    if not t.get("ok"):
+        return None, t
+    spec = t["tasks"].get(name)
+    if not isinstance(spec, dict):
+        return None, {"ok": False, "error": "no such task: %s" % name}
+    steps = spec.get("steps") or []
+    if not steps:
+        return None, {"ok": False, "error": "task %s has no steps" % name}
+    missing = [x for x in steps if not load_home(x).get("ok")]
+    if missing:
+        return None, {"ok": False, "error": "missing pose files: %s" % ", ".join(missing)}
+    return list(steps), spec
+
+
+def preview_task(name):
+    """只读预演：首段起点取当前实际角度，后续段起点取上一段终点；不下发任何指令。"""
+    steps, spec = _task_steps(name)
+    if steps is None:
+        return spec
+    cur = {}
+    for joint in ARM_JOINTS:
+        item = _item_for(joint)
+        if not item:
+            return {"ok": False, "error": "no motor mapping for %s" % joint}
+        m = _motor(int(item["motor"]))
+        if not m or not m.get("online") or m.get("pos_raw") is None:
+            return {"ok": False, "error": "motor for %s offline" % joint}
+        cur[joint] = int(m["pos_raw"])
+    out = []
+    total = 0.0
+    for step in steps:
+        pose = load_home(step)["pose"]
+        legs = []
+        dmax = 0
+        for joint in ARM_JOINTS:
+            item = _item_for(joint)
+            target = deg_to_raw(item, pose["joints"][joint])
+            delta = target - cur[joint]
+            dmax = max(dmax, abs(delta))
+            legs.append({"joint": joint, "motor": int(item["motor"]),
+                         "start_deg": round(raw_to_deg(item, cur[joint]), 2),
+                         "target_deg": round(raw_to_deg(item, target), 2),
+                         "delta_deg": round(delta / COUNTS_PER_DEG, 2)})
+            cur[joint] = target
+        samples = plan7(dmax) if dmax > 0 else [0.0]
+        dur = round((len(samples) - 1) * SAMPLE_DT, 2)
+        total += dur + TASK_STEP_PAUSE
+        out.append({"step": step, "legs": legs,
+                    "max_step_deg": round(dmax / COUNTS_PER_DEG, 2),
+                    "points": len(samples), "duration": dur,
+                    "over_limit": bool(dmax / COUNTS_PER_DEG > MAX_STEP_DEG)})
+    return {"ok": True, "task": name, "steps": out, "total_duration": round(total, 2)}
+
+
+def run_task(name):
+    """异步执行任务：按 steps 顺序逐段 MoveJ，立即返回；进度看 /arm_ctrl/tasks。"""
+    steps, spec = _task_steps(name)
+    if steps is None:
+        return spec
+    with _task_lock:
+        if _task.get("running"):
+            return {"ok": False, "error": "busy: task %s is running" % _task.get("name")}
+    with _lock:
+        if _job is not None:
+            return {"ok": False, "error": "busy: a move is already running"}
+    _task_abort.clear()
+    with _task_lock:
+        _task.update({"name": name, "steps": list(steps), "index": -1, "running": True,
+                      "error": "", "ts": time.time(), "done": [], "log": []})
+    threading.Thread(target=_task_worker, args=(name, list(steps)),
+                     name="arm-task", daemon=True).start()
+    return {"ok": True, "task": name, "steps": list(steps), "async": True}
+
+
+def _task_worker(name, steps):
+    def finish(err):
+        with _task_lock:
+            _task.update({"running": False, "error": err, "ts": time.time()})
+
+    for i, step in enumerate(steps):
+        if _task_abort.is_set():
+            return finish("aborted")
+        with _task_lock:
+            _task["index"] = i
+            _task["log"].append("%s start" % step)
+        res = movej(name=step)
+        if not res.get("ok"):
+            return finish("step %s: %s" % (step, res.get("error")))
+        t0 = time.time()
+        while True:
+            if _task_abort.is_set():
+                stop()
+                return finish("aborted")
+            if not get_state().get("moving"):
+                break
+            if time.time() - t0 > TASK_STEP_TIMEOUT:
+                return finish("step %s timeout" % step)
+            time.sleep(0.05)
+        with _task_lock:
+            _task["done"].append(step)
+            _task["log"].append("%s done" % step)
+        if i < len(steps) - 1:
+            time.sleep(TASK_STEP_PAUSE)
+    finish("")
 
 
 def get_state():

@@ -6,6 +6,8 @@
   唤醒（老灯老灯 / 近音变体） -> 进入动作模式，15 秒无指令自动退出
   打开夹爪 / 夹爪打开 / 打开夹子 … -> 夹爪张开（177.6°）
   夹爪关闭 / 关闭夹爪 / 夹紧 …     -> 夹爪夹紧（140.0°）
+  生气                            -> 执行 angry 任务（home_waypoint1 -> task_angry）
+  开心                            -> 执行 go_home 任务（task_grasp_waypoint1 -> home_waypoint1 -> home）
   退出（退出动作 / 结束动作）      -> 立即退出动作模式并松扭矩
 
 触发方式：在 ASR 流式文本里做模糊匹配，命中即「消费」到该位置，
@@ -17,6 +19,7 @@ import os
 import threading
 import time
 
+import arm_ctrl
 import asr_worker
 import gripper
 
@@ -30,9 +33,9 @@ CLOSE_VARIANTS = ("夹爪关闭", "关闭夹爪", "夹爪闭合", "闭合夹爪"
                   "夹紧夹爪", "关闭夹子", "夹子关闭", "夹爪合上")
 EXIT_VARIANTS = ("退出动作", "结束动作", "退出夹爪")
 
-# 短指令（2 字）：只做拼音归一后的连续子串匹配，不做模糊滑窗，避免「很开心」之类误触发
-OPEN_SHORT = ("生气",)
-CLOSE_SHORT = ("开心",)
+# 短指令（2 字）：唤醒后直接触发机械臂任务（arm_ctrl.run_task）。
+# 只做拼音归一后的连续子串匹配，不做模糊滑窗，避免「很开心」之类误触发。
+TASK_SHORT = {"生气": "angry", "开心": "go_home"}
 
 WAKE_THRESH = 0.70
 CMD_THRESH = 0.78
@@ -201,11 +204,11 @@ def _process(text, synthetic=False):
     exit_hit = _find(tail, EXIT_VARIANTS, CMD_THRESH)
     open_hit = _find(tail, OPEN_VARIANTS, CMD_THRESH)
     close_hit = _find(tail, CLOSE_VARIANTS, CMD_THRESH)
-    open_short = _find_exact(tail, OPEN_SHORT)
-    close_short = _find_exact(tail, CLOSE_SHORT)
+    task_hit = _find_exact(tail, tuple(TASK_SHORT))
     cands = [(h[0], kind, h[1]) for kind, h in
-             (("exit", exit_hit), ("open", open_hit), ("close", close_hit),
-              ("open", open_short), ("close", close_short)) if h]
+             (("exit", exit_hit), ("open", open_hit), ("close", close_hit)) if h]
+    if task_hit:
+        cands.append((task_hit[0], "task", task_hit[1]))
     if not cands:
         _expire(now)
         return fired
@@ -221,6 +224,29 @@ def _process(text, synthetic=False):
         print("[voice] 退出指令 %r" % variant, flush=True)
         _release_if_voice()
         fired.append("exit")
+        return fired
+
+    if kind == "task":
+        task_name = TASK_SHORT.get(variant) or ""
+        ok, err = False, ""
+        try:
+            res = arm_ctrl.run_task(task_name)
+            ok = bool(res.get("ok"))
+            err = str(res.get("error") or "")
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, e)
+        with _lock:
+            _state["consumed"] = consumed + cands[0][0]
+            _state["wake_ts"] = now
+            _state["last_cmd"] = variant
+            _state["last_cmd_ts"] = now
+            _state["hits"] = _state["hits"] + 1
+            _state["error"] = "" if ok else err
+        if ok:
+            print("[voice] 指令 %r -> 任务 %s（动作模式计时刷新）" % (variant, task_name), flush=True)
+        else:
+            print("[voice] 指令 %r -> 任务 %s 失败: %s" % (variant, task_name, err), flush=True)
+        fired.append("task:" + task_name)
         return fired
 
     ok, err = gripper.command(kind, source="voice")

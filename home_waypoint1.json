@@ -1,0 +1,24 @@
+{
+  "_comment": "命名位姿：record 时读到的六轴实际角度（度）。MoveJ 以此为 target，起点永远是执行时的当前实际角度；raw 为电机计数便于复核；gripper 仅记录，不参与五轴 MoveJ。",
+  "name": "home_waypoint1",
+  "recorded_at": "2026-12-07T09:03:11+0800",
+  "joints": {
+    "Joint_1": 0.26,
+    "Joint_2": 94.48,
+    "Joint_3": -90.44,
+    "Joint_4": -64.95,
+    "Joint_5": 0.09
+  },
+  "raw": {
+    "Joint_1": 2045,
+    "Joint_2": 973,
+    "Joint_3": 3077,
+    "Joint_4": 2787,
+    "Joint_5": 2049
+  },
+  "gripper": {
+    "motor": 6,
+    "raw": 1600,
+    "deg": -0.9
+  }
+}

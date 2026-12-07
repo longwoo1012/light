@@ -576,9 +576,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/arm_ctrl/state":
             self._send(200, "application/json",
                        json.dumps(arm_ctrl.get_state(), ensure_ascii=False).encode())
+        elif path == "/arm_ctrl/tasks":
+            lt = arm_ctrl.load_tasks()
+            self._send(200, "application/json", json.dumps(
+                {"ok": lt.get("ok"), "error": lt.get("error"),
+                 "tasks": lt.get("tasks") or {}, "state": arm_ctrl.task_state()},
+                ensure_ascii=False).encode())
         elif path == "/arm_ctrl/home":
+            nm = "home"
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    if kv.startswith("name="):
+                        nm = kv[5:] or "home"
             self._send(200, "application/json",
-                       json.dumps(arm_ctrl.load_home(), ensure_ascii=False).encode())
+                       json.dumps(arm_ctrl.load_home(nm), ensure_ascii=False).encode())
         elif path == "/gripper/flip":
             ok, cfg = gripper.flip()
             self._send(200, "application/json",
@@ -661,6 +672,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     res = arm_ctrl.load_home(data.get("name") or "home")
                 else:
                     res = arm_ctrl.record_home(data.get("name") or "home")
+            elif path == "/arm_ctrl/task":
+                nm = data.get("name") or ""
+                if bool(data.get("dry_run", False)):
+                    res = arm_ctrl.preview_task(nm)
+                else:
+                    res = arm_ctrl.run_task(nm)
             elif path == "/arm_ctrl/movej":
                 res = arm_ctrl.movej(data.get("targets"), data.get("limit"),
                                      data.get("name"), bool(data.get("dry_run", False)))

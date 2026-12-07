@@ -1,0 +1,20 @@
+{
+  "_comment": "任务 = 按顺序串接的命名位姿，每段都是一次 MoveJ（起点取执行时的电机实际角度，五轴同步七段插值）。位姿文件为同目录 <name>.json。",
+  "tasks": {
+    "angry": {
+      "steps": [
+        "home_waypoint1",
+        "task_angry"
+      ],
+      "note": "先经过 home_waypoint1，再运动到 task_angry"
+    },
+    "go_home": {
+      "steps": [
+        "task_grasp_waypoint1",
+        "home_waypoint1",
+        "home"
+      ],
+      "note": "从实时当前角度出发，经 task_grasp_waypoint1、home_waypoint1，最后回到 home"
+    }
+  }
+}
