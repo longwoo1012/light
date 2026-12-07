@@ -23,3 +23,7 @@ gripper_config.json
 *.bak-*
 # 单文件生成产物（由 make_artifact_page.js 生成）
 light_urdf/web/artifact_page.html
+# frontend deps and build output
+node_modules/
+dist/
+.venv/
