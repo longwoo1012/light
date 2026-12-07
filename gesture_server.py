@@ -575,7 +575,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        json.dumps(gripper.get_state(), ensure_ascii=False).encode())
         elif path == "/arm_ctrl/state":
             self._send(200, "application/json",
-                       json.dumps(arm_ctrl.get_state(), ensure_ascii=False).encode())
+                       json.dumps({**arm_ctrl.get_state(), "task": arm_ctrl.task_state()},
+                                  ensure_ascii=False).encode())
         elif path == "/arm_ctrl/tasks":
             lt = arm_ctrl.load_tasks()
             self._send(200, "application/json", json.dumps(

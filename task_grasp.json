@@ -1,19 +1,19 @@
 {
-  "_comment": "抓取点：关节角直接继承 task_pregrasp，夹爪取 gripper_config.close_counts。非实测快照（measured=false），机械臂未移动到该点、夹爪未实际动作。",
+  "_comment": "抓取点：关节角直接继承 task_pregrasp，夹爪取 gripper_config.close_counts。非实测快照（measured=false），机械臂未移动到该点、夹爪未实际动作。 | 2026-12-07 J2 由 -14.5 调至 -9.5（+5°，raw 2213 -> 2156），修复抓取时夹爪顶桌面。",
   "name": "task_grasp",
   "recorded_at": "2026-12-07T09:12:48+0800",
   "measured": false,
   "source": "joints <- task_pregrasp.json (2026-12-07T09:08:47+0800); gripper <- gripper_config.close_counts=1593",
   "joints": {
     "Joint_1": 3.16,
-    "Joint_2": -14.5,
+    "Joint_2": -9.5,
     "Joint_3": -91.67,
     "Joint_4": -14.24,
     "Joint_5": 10.72
   },
   "raw": {
     "Joint_1": 2012,
-    "Joint_2": 2213,
+    "Joint_2": 2156,
     "Joint_3": 3091,
     "Joint_4": 2210,
     "Joint_5": 2170

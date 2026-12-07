@@ -17,6 +17,7 @@ import re
 import threading
 import time
 
+import gripper
 import motor_monitor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -656,6 +657,55 @@ def task_state():
     return st
 
 
+def _norm_step(s):
+    """步骤归一：字符串 -> {"pose":..,"dwell":0,"gripper":None}；
+    字典 -> {"pose":..,"dwell":秒,"gripper":open|close|auto|None}。"""
+    if isinstance(s, str):
+        return {"pose": s, "dwell": 0.0, "gripper": None}
+    if isinstance(s, dict):
+        pose = s.get("pose") or s.get("name")
+        if not pose:
+            return None
+        try:
+            dwell = max(0.0, float(s.get("dwell") or 0.0))
+        except (TypeError, ValueError):
+            return None
+        gp = s.get("gripper")
+        gp = str(gp).strip().lower() if gp else None
+        if gp not in (None, "open", "close", "auto"):
+            return None
+        return {"pose": str(pose), "dwell": dwell, "gripper": gp}
+    return None
+
+
+def _gripper_counts():
+    try:
+        with open(os.path.join(HERE, "gripper_config.json"), "r", encoding="utf-8") as f:
+            cfg = json.load(f) or {}
+        return float(cfg.get("open_counts", 2021)), float(cfg.get("close_counts", 1593))
+    except Exception:
+        return 2021.0, 1593.0
+
+
+def _resolve_gripper(step):
+    """该段是否下发夹爪动作。open/close 直接用；auto 按位姿文件里的夹爪状态推断；None 不碰。"""
+    want = step.get("gripper")
+    if not want:
+        return None
+    if want in ("open", "close"):
+        return want
+    pose = load_home(step["pose"]).get("pose") or {}
+    gp = pose.get("gripper") or {}
+    st = str(gp.get("state") or "").strip().lower()
+    if st in ("open", "close"):
+        return st
+    raw = gp.get("raw")
+    if raw is None:
+        return None
+    o, c = _gripper_counts()
+    return "open" if float(raw) >= (o + c) / 2.0 else "close"
+
+
 def _task_steps(name):
     t = load_tasks()
     if not t.get("ok"):
@@ -663,13 +713,19 @@ def _task_steps(name):
     spec = t["tasks"].get(name)
     if not isinstance(spec, dict):
         return None, {"ok": False, "error": "no such task: %s" % name}
-    steps = spec.get("steps") or []
-    if not steps:
+    raw = spec.get("steps") or []
+    if not raw:
         return None, {"ok": False, "error": "task %s has no steps" % name}
-    missing = [x for x in steps if not load_home(x).get("ok")]
+    steps = []
+    for s in raw:
+        n = _norm_step(s)
+        if n is None:
+            return None, {"ok": False, "error": "bad step in task %s: %r" % (name, s)}
+        steps.append(n)
+    missing = [x["pose"] for x in steps if not load_home(x["pose"]).get("ok")]
     if missing:
         return None, {"ok": False, "error": "missing pose files: %s" % ", ".join(missing)}
-    return list(steps), spec
+    return steps, spec
 
 
 def preview_task(name):
@@ -689,7 +745,7 @@ def preview_task(name):
     out = []
     total = 0.0
     for step in steps:
-        pose = load_home(step)["pose"]
+        pose = load_home(step["pose"])["pose"]
         legs = []
         dmax = 0
         for joint in ARM_JOINTS:
@@ -704,8 +760,10 @@ def preview_task(name):
             cur[joint] = target
         samples = plan7(dmax) if dmax > 0 else [0.0]
         dur = round((len(samples) - 1) * SAMPLE_DT, 2)
-        total += dur + TASK_STEP_PAUSE
-        out.append({"step": step, "legs": legs,
+        total += dur + step["dwell"] + TASK_STEP_PAUSE
+        out.append({"step": step["pose"], "dwell": step["dwell"],
+                    "gripper": _resolve_gripper(step),
+                    "no_move": bool(dmax == 0), "legs": legs,
                     "max_step_deg": round(dmax / COUNTS_PER_DEG, 2),
                     "points": len(samples), "duration": dur,
                     "over_limit": bool(dmax / COUNTS_PER_DEG > MAX_STEP_DEG)})
@@ -729,36 +787,75 @@ def run_task(name):
                       "error": "", "ts": time.time(), "done": [], "log": []})
     threading.Thread(target=_task_worker, args=(name, list(steps)),
                      name="arm-task", daemon=True).start()
-    return {"ok": True, "task": name, "steps": list(steps), "async": True}
+    return {"ok": True, "task": name, "async": True,
+            "steps": [x["pose"] for x in steps]}
 
 
 def _task_worker(name, steps):
     def finish(err):
+        try:
+            gripper.set_task_lock(False)
+        except Exception:
+            pass
         with _task_lock:
             _task.update({"running": False, "error": err, "ts": time.time()})
 
+    try:
+        gripper.set_task_lock(True)
+    except Exception as e:
+        print("[arm_ctrl] gripper task lock failed: %s" % e, flush=True)
+
     for i, step in enumerate(steps):
+        pose = step["pose"]
         if _task_abort.is_set():
             return finish("aborted")
         with _task_lock:
             _task["index"] = i
-            _task["log"].append("%s start" % step)
-        res = movej(name=step)
-        if not res.get("ok"):
-            return finish("step %s: %s" % (step, res.get("error")))
-        t0 = time.time()
-        while True:
-            if _task_abort.is_set():
-                stop()
-                return finish("aborted")
-            if not get_state().get("moving"):
-                break
-            if time.time() - t0 > TASK_STEP_TIMEOUT:
-                return finish("step %s timeout" % step)
-            time.sleep(0.05)
+            _task["log"].append("%s start" % pose)
+
+        legs, err = _preview_legs([(j, load_home(pose)["pose"]["joints"][j]) for j in ARM_JOINTS])
+        if err:
+            return finish("step %s: %s" % (pose, err))
+        if legs and max(abs(l["delta"]) for l in legs) > 0:
+            res = movej(name=pose)
+            if not res.get("ok"):
+                return finish("step %s: %s" % (pose, res.get("error")))
+            t0 = time.time()
+            while True:
+                if _task_abort.is_set():
+                    stop()
+                    return finish("aborted")
+                if not get_state().get("moving"):
+                    break
+                if time.time() - t0 > TASK_STEP_TIMEOUT:
+                    return finish("step %s timeout" % pose)
+                time.sleep(0.05)
+        else:
+            with _task_lock:
+                _task["log"].append("%s already at pose, skip MoveJ" % pose)
+
+        kind = _resolve_gripper(step)
+        if kind:
+            ok, gerr = gripper.command(kind, source="task")
+            with _task_lock:
+                _task["log"].append("%s gripper %s %s"
+                                    % (pose, kind, "ok" if ok else gerr))
+            if not ok:
+                return finish("step %s gripper %s: %s" % (pose, kind, gerr))
+
+        if step["dwell"] > 0:
+            t1 = time.time()
+            while time.time() - t1 < step["dwell"]:
+                if _task_abort.is_set():
+                    stop()
+                    return finish("aborted")
+                time.sleep(0.05)
+            with _task_lock:
+                _task["log"].append("%s dwell %.1fs" % (pose, step["dwell"]))
+
         with _task_lock:
-            _task["done"].append(step)
-            _task["log"].append("%s done" % step)
+            _task["done"].append(pose)
+            _task["log"].append("%s done" % pose)
         if i < len(steps) - 1:
             time.sleep(TASK_STEP_PAUSE)
     finish("")

@@ -163,7 +163,7 @@ def _submit_move(kind, source, cfg):
             "target_deg": round(target * 360.0 / 4096.0, 1),
             "sent_ts": time.time(), "moves": _state["moves"] + 1,
             "error": "", "source": source,
-            "hold_torque": (source == "voice"),
+            "hold_torque": (source in ("voice", "task")),
         })
     print(f"[gripper] {kind} <- {source}: goal {target} ({target * 360.0 / 4096.0:.1f}°)",
           flush=True)
@@ -193,9 +193,25 @@ def command(kind, source="voice"):
     return _submit_move(kind, source, cfg)
 
 
+_task_locked = False
+
+
+def set_task_lock(on):
+    """任务执行期间锁住夹爪：手势不再下发开合/松扭矩，避免把夹住的东西放掉。"""
+    global _task_locked
+    _task_locked = bool(on)
+    return {"ok": True, "locked": _task_locked}
+
+
+def is_task_locked():
+    return _task_locked
+
+
 def update(gestures):
     """每个推理帧调用一次；gestures 为 gesture_server 的 gesture_state 列表。"""
     now = time.time()
+    if _task_locked:
+        return
     want = _want_of(gestures)
     with _lock:
         cfg = dict(_cfg)
@@ -211,8 +227,8 @@ def update(gestures):
         if want == _state["state"]:
             return
         if want == "idle":
-            # 语音下发的姿态由夹爪保持，不被「手势没手」放掉
-            if _state["source"] == "voice" and _state.get("hold_torque"):
+            # 语音/任务下发的姿态由夹爪保持，不被「手势没手」放掉
+            if _state["source"] in ("voice", "task") and _state.get("hold_torque"):
                 return
             _submit_release("gesture")
             return
